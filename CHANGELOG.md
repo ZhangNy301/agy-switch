@@ -12,8 +12,26 @@
   launcher in its place (pip's console-script launcher) that runs a Python
   port of the bash shim, so tools that start `agy` without a shell keep
   working; falls back to `agy.cmd` without pip; repaired after agy updates.
-  Shims start Python via `py -3` when available, and use 8.3 short paths in
-  `.cmd` files so non-ASCII user folders work
+  Shims start Python via `py -3` when available (checked to really run
+  Python 3.7+, then remembered in `proxy.json`), and use 8.3 short paths in
+  `.cmd` files so non-ASCII user folders work. Where a folder has no 8.3
+  name, the `.cmd` is written as UTF-8 and puts the console code page back
+  when it exits
+- An `agy update` that lands while agy is running moves the busy
+  `agy.real.exe` aside and still puts the shim back. The old copy is deleted
+  once it exits, and if the move fails agy-switch says so instead of
+  silently leaving agy unshimmed
+- `py`, `curl`, `tasklist`, `powershell`, `chcp` and `agy` are looked up on
+  `PATH` (and in System32) only, never in the current folder, so running
+  agy-switch or the shim in an untrusted folder can't start a planted binary
+- Proxy credentials reach `curl` through its environment, not its command
+  line, where other processes could read them. curl runs with `-q`, so a
+  `proxy` line in `~/.curlrc` can't replace the proxy being tested
+- Login and logout stop with an error if the Credential Manager refuses to
+  remove the current login. If a cancelled login can't put the old one back,
+  it says to run `agy-switch use _last`
+- Background `tasklist`, `powershell` and `curl` calls no longer flash a
+  console window, and a failed `tasklist` no longer stops a running bridge
 - Switching stops with an error if the Credential Manager refuses the write,
   instead of falling back to a token file agy on Windows doesn't read
 - Fix: client secrets scanned from the agy binary are cut to their fixed

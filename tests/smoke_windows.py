@@ -137,6 +137,24 @@ try:
     check("one agy-switch shim, no stray agy.cmd",
           not os.path.exists(os.path.join(AGYBIN, "agy.cmd")))
 
+    # `agy update` while agy is running: the busy agy.real.exe can't be
+    # overwritten, so it is moved aside to agy.real.exe.old.<pid>
+    def old_copies():
+        return [f for f in os.listdir(AGYBIN) if f.startswith("agy.real.exe.old.")]
+    busy = subprocess.Popen([real_exe, "/c", "ping -n 120 127.0.0.1 >nul"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        shutil.copy(os.path.join(os.environ["WINDIR"], "System32", "cmd.exe"), shim_exe)
+        asw("proxy", "status")
+        check("repair works while agy.real.exe is running",
+              m.is_shim(shim_exe) and not m.is_shim(real_exe) and os.path.isfile(real_exe)
+              and len(old_copies()) == 1)
+    finally:
+        busy.terminate()
+        busy.wait()
+    asw("proxy", "status")
+    check("the moved-aside agy is deleted once it has exited", old_copies() == [])
+
     # --- agy.cmd fallback when pip's launcher is missing ------------------------
     db = m.load_proxy_db()
     real_launcher = m._win_launcher
@@ -154,6 +172,108 @@ try:
     m.install_shim_win(m.load_proxy_db())
     check("upgrading back to the exe shim removes agy.cmd",
           m.is_shim(shim_exe) and not os.path.exists(cmd_shim))
+
+    # --- agy.cmd for a non-ASCII folder with 8.3 names disabled -----------------
+    old_short = m.win_short_path
+    m.win_short_path = lambda p: p
+    m._win_launcher = lambda: None
+    try:
+        accented_dir = os.path.join(SANDBOX, "José_cmd")
+        os.makedirs(accented_dir)
+        accented_real = os.path.join(accented_dir, "agy.real.exe")
+        shutil.copy(os.path.join(os.environ["WINDIR"], "System32", "cmd.exe"), accented_real)
+        m.install_shim_win({"real_path": accented_real,
+                            "orig_path": os.path.join(accented_dir, "agy.exe")})
+    finally:
+        m.win_short_path = old_short
+        m._win_launcher = real_launcher
+    accented_cmd = os.path.join(accented_dir, "agy.cmd")
+    with open(accented_cmd, "rb") as f:
+        cmd_bytes = f.read()
+    check("non-ASCII agy.cmd is UTF-8, not '?'",
+          "José".encode("utf-8") in cmd_bytes and b"?" not in cmd_bytes
+          and rb"\System32\chcp.com" in cmd_bytes)
+    r = subprocess.run([accented_cmd, "/c", "exit 5"], capture_output=True, timeout=120)
+    check("non-ASCII agy.cmd runs the real agy", r.returncode == 5)
+    def last_number(text):
+        words = text.split()
+        return words[-1].rstrip(".") if words and words[-1].rstrip(".").isdigit() else None
+    cp_orig = last_number(subprocess.run("chcp", shell=True, capture_output=True, text=True).stdout)
+    if cp_orig:
+        # switch to a known page, run the shim, report the page, then put the
+        # console back the way it was
+        cp_test = "850" if cp_orig == "437" else "437"
+        r = subprocess.run(f'cmd /d /s /c "chcp {cp_test} >nul & call "{accented_cmd}" /c exit 0'
+                           f' & chcp & chcp {cp_orig} >nul"',
+                           capture_output=True, text=True, timeout=120)
+        check("non-ASCII agy.cmd puts the code page back", last_number(r.stdout) == cp_test)
+    else:
+        print("skip non-ASCII agy.cmd code page check (no console)")
+
+    # --- the shim's Python command is probed once, then cached -----------------
+    real_probe, calls = m._probe_py, []
+    m._probe_py = lambda c: calls.append(c) or real_probe(c)
+    try:
+        cfg = {}
+        first = m.win_python_command(cfg)
+        n = len(calls)
+        cached = cfg.get("win_python")
+        check("python command cached after the first probe",
+              m.win_python_command(cfg) == first and len(calls) == n
+              and (cached is None or cached["cmd"] == first))
+        if cached:
+            # py.exe still there, but the Python it ran was uninstalled
+            stale = {"win_python": {"cmd": cached["cmd"],
+                                    "python": os.path.join(SANDBOX, "gone", "python.exe")}}
+            before = len(calls)
+            m.win_python_command(stale)
+            check("probed again once the cached Python is gone",
+                  len(calls) > before and stale["win_python"]["python"] == cached["python"])
+        else:
+            print("skip python cache re-probe check (no py launcher here)")
+        check("an old list-form cache is probed again",
+              m.win_python_command({"win_python": [r"C:\gone\py.exe", "-3"]})[0] != r"C:\gone\py.exe")
+    finally:
+        m._probe_py = real_probe
+
+    # --- abandoned login whose restore is refused keeps the stash --------------
+    m.switch_to("b")
+    stash = os.path.join(m.STORE, ".stash-token")
+    real_net, real_bin = m.net_ok, m.AGY_BIN
+    m.net_ok = lambda: ("ok", "US")
+    m.AGY_BIN = os.path.join(os.environ["WINDIR"], "System32", "hostname.exe")  # "agy" that logs nobody in
+    real_write = m._wincred_write
+    m._wincred_write = lambda secret: (1, "simulated failure")
+    try:
+        try:
+            m.cmd_login()
+            exited = None
+        except SystemExit as e:
+            exited = e.code
+        check("refused restore exits non-zero and keeps the stash",
+              exited == 1 and os.path.isfile(stash))
+        check("the original login is in the _last profile",
+              m.refresh_token_of(m.load_json(m.profile_path("_last"))) == "rt-b")
+    finally:
+        m._wincred_write, m.net_ok, m.AGY_BIN = real_write, real_net, real_bin
+    m.switch_to("_last")
+    check("`use _last` brings it back", m.refresh_token_of(m.kc_read_cred()[0]) == "rt-b")
+
+    # --- logout --revoke whose Credential Manager delete fails ------------------
+    m.write_json_atomic(m.profile_path("b"), m.load_json(m.profile_path("_last")))
+    real_call, real_del = m._json_call, m.kc_delete
+    m._json_call = lambda *a, **k: {}
+    m.kc_delete = lambda: False
+    try:
+        try:
+            m.cmd_logout("b", True)
+            err = ""
+        except m.CredentialStoreError as e:
+            err = str(e)
+        check("failed logout after revoke says the grant is gone",
+              "already revoked" in err and os.path.isfile(m.profile_path("b")))
+    finally:
+        m._json_call, m.kc_delete = real_call, real_del
 finally:
     m.kc_delete()
 
@@ -232,6 +352,71 @@ msvcrt.kbhit = lambda: True
 t = m.WinTerm()
 check("WinTerm key mapping",
       [t.key() for _ in range(7)] == ["up", "down", "enter", "esc", "q", "\x03", ""])
+
+# --- proxy credentials in curl env --------------------------------------------
+px_env = m._curl_proxy_env("http://user:secret@127.0.0.1:8080")
+check("proxy env sets HTTPS_PROXY and ALL_PROXY",
+      px_env.get("HTTPS_PROXY") == "http://user:secret@127.0.0.1:8080" and
+      px_env.get("ALL_PROXY") == "http://user:secret@127.0.0.1:8080" and
+      "NO_PROXY" not in px_env)
+
+# --- FileLock non-contention error ---------------------------------------------
+import errno
+lock_path = os.path.join(SANDBOX, "test_lock.lck")
+with m.FileLock(lock_path):
+    pass
+check("FileLock basic lock/unlock", True)
+orig_locking = msvcrt.locking
+try:
+    def fake_locking(fd, mode, n):
+        raise OSError(errno.EINVAL, "Invalid argument")
+    msvcrt.locking = fake_locking
+    try:
+        with m.FileLock(lock_path):
+            pass
+        check("FileLock raises on non-contention error", False)
+    except OSError as e:
+        check("FileLock raises on non-contention error", e.errno == errno.EINVAL)
+finally:
+    msvcrt.locking = orig_locking
+
+# --- lookups never resolve to the current directory ----------------------------
+trap = os.path.join(SANDBOX, "cwdtrap")
+os.makedirs(trap)
+with open(os.path.join(trap, "decoy.exe"), "wb") as f:
+    f.write(b"MZ")
+old_cwd, old_path = os.getcwd(), os.environ["PATH"]
+os.chdir(trap)
+try:
+    os.environ["PATH"] = os.pathsep.join([".", "relative", old_path])
+    check("which_cmd skips cwd and relative PATH entries", m.which_cmd("decoy") is None)
+    os.environ["PATH"] = os.pathsep.join([trap, old_path])
+    check("which_cmd uses an absolute PATH entry even when it is the cwd",
+          (m.which_cmd("decoy") or "").lower() == os.path.join(trap, "decoy.exe").lower())
+    os.environ["PATH"] = os.pathsep.join([trap, old_path])
+    with open(os.path.join(trap, "curl.exe"), "wb") as f:
+        f.write(b"MZ")
+    check("System32 curl wins over one on PATH",
+          (m.curl_exe() or "").lower().endswith(r"\system32\curl.exe"))
+    os.environ["PATH"] = old_path
+    check("system tools resolve under System32",
+          m._win_sys_exe("tasklist.exe").lower().endswith(r"\system32\tasklist.exe"))
+    check("missing system tool gives None", m._win_sys_exe("no-such-tool.exe") is None)
+finally:
+    os.chdir(old_cwd)
+    os.environ["PATH"] = old_path
+check("which_cmd still finds agy on PATH",
+      (m.which_cmd("agy") or "").lower() == os.path.join(AGYBIN, "agy.exe").lower())
+
+# --- curl ignores ~/.curlrc, so a `proxy` line there can't override the one under test
+seen = []
+real_call = subprocess.call
+subprocess.call = lambda argv, **kw: seen.append(argv) or 0
+try:
+    m.http_test("http://127.0.0.1:9")
+finally:
+    subprocess.call = real_call
+check("curl is started with -q first", bool(seen) and seen[0][1:2] == ["-q"])
 
 print(f"\n{len(failed)} failed" if failed else "\nall checks passed")
 sys.exit(1 if failed else 0)

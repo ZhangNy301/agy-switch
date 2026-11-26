@@ -15,18 +15,35 @@ Write-Host 'agy-switch installer'
 # Python upgrade, where a stored python.exe path would go stale.
 $PyCommand = $null
 $Python = $null
+$SysRoot = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+# PowerShell never runs a bare name from the current folder, but a relative
+# PATH entry (".", "tools") still resolves under it: only trust absolute entries
+$AbsPathDirs = @($env:Path -split ';' | ForEach-Object { $_.Trim().Trim('"').TrimEnd('\') } |
+    Where-Object { $_ -match '^([A-Za-z]:|\\\\)' -and $_ -notmatch '^[A-Za-z]:[^\\]' })
 foreach ($cand in @(@('py', '-3'), @('python'), @('python3'))) {
     $exe = $cand[0]
     $pre = @($cand | Select-Object -Skip 1)
-    $cmd = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $cmd) { continue }
+    $exePath = $null
+    if ($exe -eq 'py') {
+        $sysPy = Join-Path $SysRoot 'py.exe'
+        $localPy = Join-Path $env:LOCALAPPDATA 'Programs\Python\Launcher\py.exe'
+        if (Test-Path -PathType Leaf $sysPy) { $exePath = $sysPy }
+        elseif (Test-Path -PathType Leaf $localPy) { $exePath = $localPy }
+    }
+    if (-not $exePath) {
+        $cmd = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue | Where-Object {
+            (Split-Path -Parent $_.Source).TrimEnd('\') -in $AbsPathDirs
+        } | Select-Object -First 1
+        if ($cmd) { $exePath = $cmd.Source }
+    }
+    if (-not $exePath) { continue }
     try {
         # no quotes inside: Windows PowerShell 5.1 mangles them in native arguments
-        $out = & $cmd.Source @pre -c 'import sys; print(sys.executable * (sys.version_info[:2] >= (3, 7)))' 2>$null
+        $out = & $exePath @pre -c 'import sys; print(sys.executable * (sys.version_info[:2] >= (3, 7)))' 2>$null
     } catch { continue }
     if ($LASTEXITCODE -eq 0 -and $out -and (Test-Path $out)) {
         $Python = "$out".Trim()
-        $PyCommand = if ($exe -eq 'py') { @($cmd.Source) + $pre } else { @($Python) }
+        $PyCommand = if ($exe -eq 'py') { @($exePath) + $pre } else { @($Python) }
         break
     }
 }
@@ -57,11 +74,35 @@ function Get-CmdSafePath([string]$Path) {
     return $Path
 }
 
-$PyExe = '"' + (Get-CmdSafePath $PyCommand[0]) + '"'
+$PySafe = (Get-CmdSafePath $PyCommand[0]).Replace('%', '%%')
+$PyExe = '"' + $PySafe + '"'
 $PyArgs = ($PyCommand | Select-Object -Skip 1) -join ' '
-$Cmd = "@echo off`r`n$PyExe $PyArgs `"$(Get-CmdSafePath $Script)`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+# %~dp0 is expanded by cmd itself, so a non-ASCII install folder never has to
+# pass through the code page
+$ScriptRef = '%~dp0..\agy-switch.py'
+$Run = "$PyExe $PyArgs `"$ScriptRef`" %*"
+if ($Run -match '^[\x00-\x7f]*$') {
+    $Lines = '@echo off', $Run, 'exit /b %ERRORLEVEL%'
+    $encoding = [Text.Encoding]::ASCII
+} else {
+    # no 8.3 short name for a non-ASCII Python path: write UTF-8 and switch cmd
+    # to it, rather than letting ASCII encoding turn the path into "?". The
+    # console's code page is put back afterwards (last word of chcp's localized
+    # output; %%~n drops a trailing "."), and chcp is called by full path so a
+    # chcp.com in the current folder can't run instead.
+    $Chcp = '"%SystemRoot%\System32\chcp.com"'
+    $Lines = '@echo off', 'setlocal',
+        "for /f `"tokens=*`" %%a in ('%SystemRoot%\System32\chcp.com') do for %%b in (%%a) do set `"AGY_CP=%%~nb`"",
+        "$Chcp 65001 >nul",
+        $Run,
+        'set "AGY_RC=%ERRORLEVEL%"',
+        "if defined AGY_CP $Chcp %AGY_CP% >nul",
+        'exit /b %AGY_RC%'
+    $encoding = New-Object System.Text.UTF8Encoding $false
+}
+$Cmd = ($Lines -join "`r`n") + "`r`n"
 foreach ($name in 'agy-switch', 'asw') {
-    [IO.File]::WriteAllText((Join-Path $BinDir "$name.cmd"), $Cmd, [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $BinDir "$name.cmd"), $Cmd, $encoding)
 }
 Write-Host "  installed: $BinDir\agy-switch.cmd (+ asw alias)"
 

@@ -57,7 +57,13 @@ def _win_console_setup():
     import ctypes
     from ctypes import wintypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    for std in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+    k32.GetStdHandle.argtypes = [wintypes.DWORD]
+    k32.GetStdHandle.restype = wintypes.HANDLE
+    k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetConsoleMode.restype = wintypes.BOOL
+    k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.SetConsoleMode.restype = wintypes.BOOL
+    for std in (0xFFFFFFF5, 0xFFFFFFF4):  # STD_OUTPUT_HANDLE (-11), STD_ERROR_HANDLE (-12)
         h = k32.GetStdHandle(std)
         mode = wintypes.DWORD()
         if h and k32.GetConsoleMode(h, ctypes.byref(mode)):
@@ -67,6 +73,51 @@ def _win_console_setup():
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
             pass
+
+
+def which_cmd(name):
+    """Find `name` on PATH. On Windows, shutil.which and CreateProcess look in
+    the current folder before PATH; this doesn't, and it skips relative PATH
+    entries, which would resolve there too. An absolute PATH entry is used
+    even when it is the current folder: the user listed it on purpose."""
+    if not IS_WIN:
+        return shutil.which(name)
+    if os.path.dirname(name):
+        return os.path.abspath(name) if os.path.isfile(name) else None
+    if name.lower() in ("py", "py.exe"):
+        for base, rel in ((os.environ.get("SystemRoot") or r"C:\Windows", "py.exe"),
+                          (os.environ.get("LOCALAPPDATA"), r"Programs\Python\Launcher\py.exe")):
+            cand = os.path.join(base, rel) if base and os.path.isabs(base) else None
+            if cand and os.path.isfile(cand):
+                return cand
+    pathext = [e.lower() for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    exts = [""] if any(name.lower().endswith(ext) for ext in pathext) else pathext
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip().strip('"')
+        if not d or not os.path.isabs(d):  # "." or "bin" resolve against the current folder
+            continue
+        for ext in exts:
+            full = os.path.join(d, name + ext)
+            if os.path.isfile(full):
+                return full
+    return None
+
+
+def _win_sys_exe(relpath):
+    """A Windows system executable under %SystemRoot%\\System32, else
+    which_cmd's PATH lookup; None when neither has it."""
+    sys32 = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+    target = os.path.join(sys32, relpath)
+    if os.path.isfile(target):
+        return target
+    return which_cmd(os.path.basename(relpath))
+
+
+def curl_exe():
+    """curl: on Windows the System32 copy, else PATH (never the current folder).
+    Callers pass -q first: a `proxy` line in ~/.curlrc would otherwise win over
+    the proxy env vars that pick the proxy to use."""
+    return _win_sys_exe("curl.exe") if IS_WIN else which_cmd("curl")
 
 
 if IS_WIN:
@@ -88,7 +139,7 @@ LEGACY_LIVE = os.path.expanduser("~/.gemini/oauth_creds.json")
 #   blob is the raw token JSON (no envelope) and carries id_token_email in
 #   place of id_token — wincred caps a blob at 2560 bytes.
 # AGY_SWITCH_KEYRING_SERVICE points the tool at a different item (for tests).
-KEYCHAIN_SERVICE = os.environ.get("AGY_SWITCH_KEYRING_SERVICE", "gemini")
+KEYCHAIN_SERVICE = os.environ.get("AGY_SWITCH_KEYRING_SERVICE") or "gemini"
 KEYCHAIN_ACCOUNT = "antigravity"
 KEYCHAIN_LOC = f"keychain://{KEYCHAIN_SERVICE}/{KEYCHAIN_ACCOUNT}"
 _GO_KEYRING_B64 = "go-keyring-base64:"
@@ -138,7 +189,7 @@ _OAUTH_CACHE = os.path.join(STORE, "oauth-client.json")
 
 def real_agy_binary():
     """Path of the real agy binary, looking through our own shim if installed."""
-    agy = shutil.which("agy")
+    agy = which_cmd("agy")
     cands = [agy, agy + ".real" if agy else None,
              os.path.expanduser("~/.local/bin/agy.real")]
     if IS_WIN:
@@ -270,7 +321,7 @@ def rel_time(dt):
 
 def load_json(path):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return json.load(f)
     except Exception:
         return None
@@ -278,7 +329,7 @@ def load_json(path):
 
 def write_json_atomic(path, obj):
     tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f)
     os.chmod(tmp, 0o600)
     replace_file(tmp, path)
@@ -320,7 +371,7 @@ def use_keychain():
             _USE_KC = not ssh_detected() and _wincred() is not None
         else:
             _USE_KC = (sys.platform == "darwin" and not ssh_detected()
-                       and shutil.which("security") is not None)
+                       and which_cmd("security") is not None)
     return _USE_KC
 
 
@@ -498,6 +549,11 @@ def kc_write(nested):
     if IS_WIN:
         rc, err = _wincred_write(_wincred_blob(base))
     else:
+        # `security -i` splits its stdin line on whitespace with its own quoting
+        # rules, so only plain names are passed (the blob is base64)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", KEYCHAIN_SERVICE):
+            KC_DEGRADED = f"unsupported keychain service name {KEYCHAIN_SERVICE!r}"
+            return False
         blob = _GO_KEYRING_B64 + base64.b64encode(json.dumps(base).encode()).decode()
         rc, _o, err = _kc_run(["-i"], stdin="add-generic-password -U -s %s -a %s -w %s\n"
                               % (KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, blob))
@@ -584,12 +640,14 @@ def _json_call(url, body, headers=None, timeout=20):
     is https:// or socks, shell out to curl (which honors the env proxy vars)."""
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
     scheme = urllib.parse.urlparse(proxy).scheme.lower()
-    if scheme in ("https", "socks5", "socks5h") and shutil.which("curl"):
-        cmd = ["curl", "-s", "--max-time", str(timeout), "--data-binary", "@-",
+    curl_bin = curl_exe()
+    if scheme in ("https", "socks5", "socks5h") and curl_bin:
+        cmd = [curl_bin, "-q", "-s", "--max-time", str(timeout), "--data-binary", "@-",
                "-w", "\n%{http_code}"]
         for k, v in (headers or {}).items():
             cmd += ["-H", f"{k}: {v}"]
-        r = subprocess.run(cmd + [url], input=body, capture_output=True)
+        r = subprocess.run(cmd + [url], input=body, capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode != 0:
             raise OSError(f"curl POST {url} failed (exit {r.returncode})")
         data, _, code = r.stdout.rpartition(b"\n")
@@ -818,7 +876,7 @@ class CredentialStoreError(Exception):
     """The OS credential store refused a write that agy-switch can't route around."""
 
 
-def write_live(nested, loc, style):
+def write_live(nested, loc, style, action="switched"):
     """Write the live credential where agy reads it. On macOS that is the
     keychain; an existing token file is kept in sync as a mirror (an agy started
     over SSH reads only the file), while the legacy gemini-cli file is never
@@ -831,9 +889,10 @@ def write_live(nested, loc, style):
         if IS_WIN:
             # agy on Windows reads the Credential Manager first, so the token
             # file would be ignored and agy would stay on the previous account
+            suffix = f"nothing was {action}" if action else "write failed"
             raise CredentialStoreError(
                 f"could not write the login to the Windows Credential Manager ({KC_DEGRADED}) — "
-                "nothing was switched")
+                f"{suffix}")
         kc_warn()
         write_json_atomic(LIVE, nested)
         return
@@ -917,10 +976,15 @@ def count_agy_procs():
         if IS_WIN:
             # with the shim installed, agy.exe is only its launcher — every
             # session also runs agy.real.exe, so count that alone
-            agy = shutil.which("agy")
+            agy = which_cmd("agy")
             images = ("agy.real.exe",) if agy and is_shim(agy) else WIN_AGY_IMAGES
-            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
-                                 text=True, errors="replace", timeout=15).stdout
+            tasklist = _win_sys_exe("tasklist.exe")
+            r = subprocess.run([tasklist, "/FO", "CSV", "/NH"], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=15,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode != 0:
+                return None
+            out = r.stdout
             return sum(1 for ln in out.splitlines()
                        if ln.split('","', 1)[0].strip('"').lower() in images)
         r = subprocess.run(["pgrep", "-f", r"(^|/)agy( |$)|agy[.]real"],
@@ -1070,6 +1134,13 @@ def cmd_logout(name, revoke):
             if kc_delete():
                 was_live = True
             else:
+                if IS_WIN:
+                    msg = (f"could not delete the login from the Windows Credential Manager "
+                           f"({KC_DEGRADED}) — logout stopped, profile '{name}' kept")
+                    if revoke:
+                        msg += ("\n  the grant was already revoked at Google, so this login no longer "
+                                f"works: run `agy-switch logout {name}` again to remove it")
+                    raise CredentialStoreError(msg)
                 kc_warn()
     for path in (LIVE, LEGACY_LIVE):
         nested, _style = read_cred(path)
@@ -1102,6 +1173,11 @@ def cmd_login():
         except (KeyboardInterrupt, EOFError):
             print()
             sys.exit(1)
+    # resolved before the live login is stashed; a bare name would let Windows
+    # look in the current folder first
+    agy_exe = which_cmd(AGY_BIN)
+    if not agy_exe:
+        die(f"{AGY_BIN} not found on PATH — install agy first")
     stash = os.path.join(STORE, ".stash-token")
     pending = os.path.join(STORE, ".pending-token")
     for p in (stash, pending):
@@ -1117,6 +1193,10 @@ def cmd_login():
         stashed_rts.add(refresh_token_of(live))
         if lp == KEYCHAIN_LOC:
             if not kc_delete():
+                if IS_WIN:
+                    raise CredentialStoreError(
+                        f"could not clear the active login from the Windows Credential Manager ({KC_DEGRADED}) — "
+                        "login aborted")
                 kc_warn()
             # with the keychain entry gone agy would fall back to its token file
             # and look logged in — stash that too so the browser flow starts
@@ -1162,8 +1242,8 @@ def cmd_login():
     # every agy start — exactly what this login just stashed away. Stand down.
     os.environ["AGY_SWITCH_NO_REASSERT"] = "1"
     try:
-        # which() honors PATHEXT on Windows, so an agy.cmd shim is found too
-        subprocess.call([shutil.which(AGY_BIN) or AGY_BIN])
+        # which_cmd() honors PATHEXT on Windows, so an agy.cmd shim is found too
+        subprocess.call([agy_exe])
     except KeyboardInterrupt:
         pass
     except OSError as e:
@@ -1214,10 +1294,19 @@ def cmd_login():
     else:
         if os.path.exists(stash):
             st = load_json(stash) or {}
-            if st.get("token"):
-                write_live(st["token"], st.get("path") or LIVE, st.get("style") or "nested")
-            for x in st.get("extra", []):
-                write_live(x["token"], x.get("path") or LIVE, x.get("style") or "nested")
+            failed = False
+            # put back every stashed entry, even when an earlier one fails
+            for x in ([st] if st.get("token") else []) + st.get("extra", []):
+                try:
+                    write_live(x["token"], x.get("path") or LIVE, x.get("style") or "nested",
+                               action="restored")
+                except CredentialStoreError as e:
+                    failed = True
+                    print(f"agy-switch: {e}", file=sys.stderr)
+            if failed:
+                # the stash stays; the same login is also the `_last` profile
+                die("login not completed, and the original login could not be put back.\n"
+                    "  It is saved as the profile '_last': run `agy-switch use _last` to restore it")
             os.remove(stash)
             print("login not completed — original account restored, nothing changed")
         else:
@@ -1822,16 +1911,42 @@ def is_shim(path):
 # (Node's spawn, Python's subprocess, editors), keeps multi-line arguments, and
 # never leaves cmd's "Terminate batch job (Y/N)?" prompt after Ctrl-C.
 WIN_SHIM_MAIN = """# @MARKER@ - managed by `agy-switch proxy`
-import runpy, sys
-sys.argv = [@SCRIPT@, "__shim", @REAL@] + sys.argv[1:]
-runpy.run_path(@SCRIPT@, run_name="__main__")
+import os, runpy, sys
+script, real = @SCRIPT@, @REAL@
+if not os.path.isfile(script):
+    ps = lambda p: "'" + p.replace("'", "''") + "'"  # PowerShell single-quoted string
+    print("agy-switch: this agy shim cannot find " + script + "\\n"
+          "  Reinstall agy-switch, or if it was uninstalled, restore agy (PowerShell):\\n"
+          "  Move-Item -Force " + ps(real) + " " + ps(os.path.abspath(sys.argv[0])),
+          file=sys.stderr)
+    sys.exit(1)
+sys.argv = [script, "__shim", real] + sys.argv[1:]
+runpy.run_path(script, run_name="__main__")
 """
 
 # Fallback when pip's launcher isn't available: agy.cmd beside agy.real.exe.
 WIN_SHIM_TEMPLATE = """@echo off
-rem @MARKER@ - managed by `agy-switch proxy`; the real binary is @REAL@
-@PY@ "@SCRIPT@" __shim "@REAL@" %*
+rem @MARKER@ - managed by `agy-switch proxy`
+@RUN@
 exit /b %ERRORLEVEL%
+"""
+
+# The same for a path with no ASCII 8.3 form: cmd reads the file as UTF-8 after
+# chcp 65001. The console's code page is put back afterwards (the last word of
+# chcp's localized output, with %%~n dropping a trailing "."), and chcp is
+# called by full path so a chcp.com in the current folder can't run instead.
+# Known limit: Ctrl-C answered with Y at cmd's "Terminate batch job?" ends
+# the file before the restore line, leaving the console on 65001. A batch file
+# can't trap that; the .exe shim, used whenever pip is present, has no prompt.
+WIN_SHIM_TEMPLATE_UTF8 = r"""@echo off
+setlocal
+rem @MARKER@ - managed by `agy-switch proxy`
+for /f "tokens=*" %%a in ('%SystemRoot%\System32\chcp.com') do for %%b in (%%a) do set "AGY_CP=%%~nb"
+"%SystemRoot%\System32\chcp.com" 65001 >nul
+@RUN@
+set "AGY_RC=%ERRORLEVEL%"
+if defined AGY_CP "%SystemRoot%\System32\chcp.com" %AGY_CP% >nul
+exit /b %AGY_RC%
 """
 
 
@@ -1855,20 +1970,51 @@ def _win_launcher():
         return None
 
 
-def win_python_command():
+def _probe_py(cmd):
+    """The python.exe that `cmd` really runs, if it is Python 3.7+; else None."""
+    try:
+        r = subprocess.run(cmd + ["-c", "import sys; print(sys.executable * (sys.version_info[:2] >= (3, 7)))"],
+                           capture_output=True, text=True, timeout=5,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        return None
+    exe = r.stdout.strip()
+    # exists, not isfile: a Store Python is a 0-byte app alias, not a plain file
+    return exe if r.returncode == 0 and exe and os.path.exists(exe) else None
+
+
+def win_python_command(cfg=None):
     """How shims start Python. The `py` launcher survives Python upgrades; a
     Microsoft Store Python's own path is versioned, so its stable app alias is
-    used instead; otherwise the running interpreter."""
-    py = shutil.which("py")
-    if py and py.lower().endswith(".exe"):
-        return [py, "-3"]
-    exe = sys.executable
-    if "\\windowsapps\\" in exe.lower():
+    used instead; otherwise the running interpreter. A candidate is used only
+    if it really runs Python 3.7+ (a stale py.exe or a disabled Store alias
+    doesn't).
+
+    Every agy-switch run rebuilds the shim, and a probe costs a Python start,
+    so the result is kept in cfg["win_python"] with the python.exe it ran.
+    It is probed again once either file is gone: uninstalling or upgrading
+    Python removes that python.exe even when py.exe stays."""
+    cached = (cfg or {}).get("win_python")
+    if (isinstance(cached, dict) and cached.get("cmd") and cached.get("python")
+            and os.path.exists(cached["cmd"][0]) and os.path.exists(cached["python"])):
+        return list(cached["cmd"])
+    found, ran = None, None
+    py = which_cmd("py")
+    if py:
+        ran = _probe_py([py, "-3"])
+        found = [py, "-3"] if ran else None
+    if not found and "\\windowsapps\\" in sys.executable.lower():
         alias = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps",
                              "python3.exe")
-        if os.path.isfile(alias):
-            return [alias]
-    return [exe]
+        if os.path.exists(alias):
+            ran = _probe_py([alias])
+            found = [alias] if ran else None
+    if cfg is not None:
+        if found:
+            cfg["win_python"] = {"cmd": found, "python": ran}
+        else:
+            cfg.pop("win_python", None)  # a later run may find a stable launcher
+    return found or [sys.executable]
 
 
 def win_short_path(path):
@@ -1877,8 +2023,12 @@ def win_short_path(path):
     if path.isascii():
         return path
     import ctypes
+    from ctypes import wintypes
     buf = ctypes.create_unicode_buffer(32768)
-    n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf))
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    k32.GetShortPathNameW.restype = wintypes.DWORD
+    n = k32.GetShortPathNameW(path, buf, len(buf))
     return buf.value if 0 < n < len(buf) and buf.value.isascii() else path
 
 
@@ -1887,10 +2037,9 @@ def _cmd_quote(path):
     return win_short_path(path).replace("%", "%%")
 
 
-def _shim_exe_bytes(launcher, real):
+def _shim_exe_bytes(launcher, real, cmd):
     import io
     import zipfile
-    cmd = win_python_command()
     exe = win_short_path(cmd[0])  # keep the launcher's "#!" line plain ASCII
     shebang = "#!" + (f'"{exe}"' if " " in exe else exe) + "".join(f" {a}" for a in cmd[1:])
     main = (WIN_SHIM_MAIN.replace("@MARKER@", SHIM_MARKER)
@@ -1899,6 +2048,45 @@ def _shim_exe_bytes(launcher, real):
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
         z.writestr("__main__.py", main)
     return launcher + shebang.encode("utf-8") + b"\r\n" + buf.getvalue()
+
+
+def _safe_replace_exe(src, dst):
+    """Replace dst with src on Windows even if dst is running, by moving dst
+    to dst.old.<pid> if direct replacement fails."""
+    try:
+        replace_file(src, dst)
+        return True
+    except OSError:
+        old = f"{dst}.old.{os.getpid()}"
+        try:
+            os.replace(dst, old)
+        except OSError:
+            return False
+        try:
+            replace_file(src, dst)
+            return True
+        except OSError:
+            try:
+                os.replace(old, dst)
+            except OSError:
+                pass
+            return False
+
+
+def _safe_remove_exe(path):
+    """Remove an executable file, moving it to .old.<pid> if it is currently in use."""
+    if not os.path.isfile(path):
+        return True
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        old = f"{path}.old.{os.getpid()}"
+        try:
+            os.replace(path, old)
+            return True
+        except OSError:
+            return False
 
 
 def _write_if_changed(path, data):
@@ -1918,13 +2106,23 @@ def _write_if_changed(path, data):
     except OSError:
         os.replace(path, f"{path}.old.{os.getpid()}")
         os.replace(tmp, path)
+    _clear_old_copies(path)
+
+
+def _clear_old_copies(path):
+    """Delete the `<path>.old.<pid>` copies left by moving a running file aside.
+    A copy that is still running can't be deleted; a later run gets it."""
     folder, name = os.path.split(path)
-    for leftover in os.listdir(folder or "."):
+    try:
+        leftovers = os.listdir(folder or ".")
+    except OSError:
+        return
+    for leftover in leftovers:
         if leftover.startswith(f"{name}.old."):
             try:
                 os.remove(os.path.join(folder, leftover))
             except OSError:
-                pass  # still running; removed on a later run
+                pass
 
 
 def install_shim_win(cfg):
@@ -1935,42 +2133,45 @@ def install_shim_win(cfg):
     Returns cfg or None."""
     real, orig = cfg.get("real_path"), cfg.get("orig_path")
     if not (real and orig):
-        found = shutil.which("agy")
+        found = which_cmd("agy")
         if not found:
             return None
         base = os.path.splitext(found)[0]
         orig, real = f"{base}.exe", f"{base}.real.exe"
     if os.path.isfile(orig) and not is_shim(orig):
-        try:
-            replace_file(orig, real)
-        except OSError:
-            # the old agy.real.exe is running and can't be replaced; leave the
-            # new agy.exe in charge until the next agy-switch run
+        if not _safe_replace_exe(orig, real):
+            print(f"agy-switch: warning: could not move the updated {orig} behind the shim "
+                  "(file in use) — agy runs without the proxy and account checks until the "
+                  "next agy-switch run", file=sys.stderr)
             return cfg if os.path.isfile(real) and cfg.get("shim_path") else None
     elif not os.path.isfile(real):
         return None
     base = os.path.splitext(orig)[0]
     legacy_cmd = f"{base}.cmd"
+    py_cmd = win_python_command(cfg)
     launcher = _win_launcher()
     if launcher:
-        _write_if_changed(orig, _shim_exe_bytes(launcher, real))
+        _write_if_changed(orig, _shim_exe_bytes(launcher, real, py_cmd))
         shim = orig
         if is_shim(legacy_cmd):  # an older agy-switch installed the .cmd form
-            try:
-                os.remove(legacy_cmd)
-            except OSError:
-                pass
+            _safe_remove_exe(legacy_cmd)
     else:
         if os.path.isfile(orig) and is_shim(orig):
-            os.remove(orig)  # the .cmd only wins PATH lookup once agy.exe is gone
-        py = " ".join(f'"{_cmd_quote(p)}"' if i == 0 else p
-                      for i, p in enumerate(win_python_command()))
-        body = (WIN_SHIM_TEMPLATE.replace("@MARKER@", SHIM_MARKER)
-                .replace("@PY@", py)
-                .replace("@SCRIPT@", _cmd_quote(SCRIPT_PATH))
-                .replace("@REAL@", _cmd_quote(real)))
-        _write_if_changed(legacy_cmd, body.replace("\n", "\r\n").encode("ascii", "replace"))
+            _safe_remove_exe(orig)  # the .cmd only wins PATH lookup once agy.exe is gone
+        py = " ".join(f'"{_cmd_quote(p)}"' if i == 0 else p for i, p in enumerate(py_cmd))
+        run = f'{py} "{_cmd_quote(SCRIPT_PATH)}" __shim "{_cmd_quote(real)}" %*'
+        if run.isascii():
+            body = WIN_SHIM_TEMPLATE.replace("@RUN@", run)
+            raw = body.replace("@MARKER@", SHIM_MARKER).replace("\n", "\r\n").encode("ascii")
+        else:
+            # no 8.3 short name to fall back on: write UTF-8 rather than let
+            # ASCII encoding turn the path into "?"
+            body = WIN_SHIM_TEMPLATE_UTF8.replace("@RUN@", run)
+            raw = body.replace("@MARKER@", SHIM_MARKER).replace("\n", "\r\n").encode("utf-8")
+        _write_if_changed(legacy_cmd, raw)
         shim = legacy_cmd
+    for path in (real, orig, legacy_cmd):
+        _clear_old_copies(path)
     cfg["shim_path"], cfg["real_path"], cfg["orig_path"] = shim, real, orig
     return cfg
 
@@ -2051,7 +2252,7 @@ def install_shim(cfg):
     shim = cfg.get("shim_path")
     real = cfg.get("real_path")
     if not shim:
-        shim = shutil.which("agy")
+        shim = which_cmd("agy")
         if not shim:
             return None
         real = shim + ".real"
@@ -2249,7 +2450,7 @@ class _Bridge:
 
     def log(self, msg):
         try:
-            with open(BRIDGE_LOG, "a") as f:
+            with open(BRIDGE_LOG, "a", encoding="utf-8", errors="replace") as f:
                 f.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
         except OSError:
             pass
@@ -2458,9 +2659,11 @@ def bridge_run():
 def _pid_is_bridge(pid):
     try:
         if IS_WIN:
+            ps = _win_sys_exe(r"WindowsPowerShell\v1.0\powershell.exe")
             q = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"
-            cmd = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", q],
-                                 capture_output=True, text=True, timeout=20).stdout
+            cmd = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", q],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                 timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         else:
             cmd = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))],
                                  capture_output=True, text=True).stdout
@@ -2479,14 +2682,22 @@ class FileLock:
     def __enter__(self):
         self.f = open(self.path, "a+")
         if IS_WIN:
-            import msvcrt
+            import errno, msvcrt
             self.f.seek(0)
+            deadline = time.time() + 30
             while True:
                 try:
                     msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1)
                     break
-                except OSError:  # LK_LOCK gives up after ~10s; keep waiting
-                    pass
+                except OSError as e:
+                    # LK_LOCK gives up with EDEADLK after ~10s of contention;
+                    # anything else (network/virtual drives) won't clear by retrying
+                    if e.errno == errno.EDEADLK and time.time() < deadline:
+                        continue
+                    self.f.close()
+                    if e.errno == errno.EDEADLK:
+                        raise TimeoutError(f"timed out waiting for the lock on {self.path}") from e
+                    raise
         else:
             import fcntl
             fcntl.flock(self.f, fcntl.LOCK_EX)
@@ -2524,7 +2735,19 @@ def bridge_ensure(timeout=5):
     if not is_socks(active_proxy()[1]):
         return None
     os.makedirs(STORE, exist_ok=True)
-    with FileLock(BRIDGE_LOCK):  # concurrent agy starts spawn one bridge
+    lock = FileLock(BRIDGE_LOCK)  # concurrent agy starts spawn one bridge
+    try:
+        lock.__enter__()
+    except OSError as e:
+        # callers treat None as "bridge failed" and fall back with a warning,
+        # rather than agy failing to start over a lock
+        try:
+            with open(BRIDGE_LOG, "a", encoding="utf-8", errors="replace") as log:
+                log.write(f"{datetime.now().isoformat(timespec='seconds')} lock failed: {e}\n")
+        except OSError:
+            pass
+        return None
+    try:
         st = bridge_state()
         if bridge_ping(st):
             return bridge_url(st)
@@ -2550,6 +2773,8 @@ def bridge_ensure(timeout=5):
             if p.poll() not in (None, 0):
                 return None
             time.sleep(0.05)
+    finally:
+        lock.__exit__(None, None, None)
     return None
 
 
@@ -2626,6 +2851,20 @@ def warn_net(state, cc):
               "  (route through a supported region such as JP/SG/US)", file=sys.stderr)
 
 
+def _curl_proxy_env(url):
+    """Build an environment dict setting proxy variables so curl uses `url`
+    without exposing credentials in its command line argv."""
+    env = dict(os.environ)
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        if url:
+            env[k] = url
+        else:
+            env.pop(k, None)
+    for k in ("NO_PROXY", "no_proxy"):
+        env.pop(k, None)
+    return env
+
+
 def net_ok():
     """Network quality for agy: (state, country_code).
     state is 'ok' | 'blocked' (API unreachable) | 'region' (IP in unsupported region).
@@ -2640,16 +2879,19 @@ def net_ok():
     # probe through the same path agy will take: the configured proxy when
     # enabled, else the user's own env proxy (via curl — urllib can't do
     # https:// or socks proxies), else direct.
-    px = []
+    curl_bin = curl_exe()
+    c_env = None
     _pn, pcfg, _ps = active_proxy()
-    if tag.startswith("P:") and pcfg and shutil.which("curl"):
-        px = ["-x", proxy_url(pcfg)]
-    elif tag.startswith("E:") and shutil.which("curl"):
-        px = ["-x", ENV_PROXY_URL]
+    if tag.startswith("P:") and pcfg and curl_bin:
+        c_env = _curl_proxy_env(proxy_url(pcfg))
+    elif tag.startswith("E:") and curl_bin:
+        c_env = _curl_proxy_env(ENV_PROXY_URL)
     def get(url):
-        if px:
-            r = subprocess.run(["curl", "-s", "--max-time", "3"] + px + [url],
-                               capture_output=True, text=True)
+        if c_env is not None:
+            r = subprocess.run([curl_bin, "-q", "-s", "--max-time", "3", url],
+                               env=c_env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             return r.stdout if r.returncode in (0,) or r.stdout else None
         try:
             return opener_direct().open(url, timeout=3).read().decode()
@@ -2711,11 +2953,13 @@ def http_test(url, timeout=8):
     Prefer curl: urllib can only do plain http:// proxies, while curl handles
     https:// (TLS to the proxy) and socks too. Any HTTP status counts as ok —
     curl exits 0 once the tunnel+TLS+HTTP round trip completes."""
-    if shutil.which("curl"):
+    curl_bin = curl_exe()
+    if curl_bin:
+        c_env = _curl_proxy_env(url)
         return subprocess.call(
-            ["curl", "-s", "--max-time", str(timeout), "-o", os.devnull,
-             "-x", url, AGY_ENDPOINT],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+            [curl_bin, "-q", "-s", "--max-time", str(timeout), "-o", os.devnull, AGY_ENDPOINT],
+            env=c_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) == 0
     try:
         op = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": url, "https": url}))
@@ -2768,20 +3012,24 @@ def probe_proxy(cfg, timeout=6):
     if not tcp_test(cfg["host"], cfg["port"], timeout=3):
         out["err"] = f"tcp {cfg['host']}:{cfg['port']} unreachable"
         return out
-    if not shutil.which("curl"):
+    curl_bin = curl_exe()
+    if not curl_bin:
         out["err"] = "curl not found"
         return out
     px = proxy_url(cfg)
-    if subprocess.call(["curl", "-s", "--max-time", str(timeout), "-o", os.devnull,
-                        "-x", px, AGY_ENDPOINT],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+    c_env = _curl_proxy_env(px)
+    if subprocess.call([curl_bin, "-q", "-s", "--max-time", str(timeout), "-o", os.devnull, AGY_ENDPOINT],
+                       env=c_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) != 0:
         out["err"] = "cannot tunnel to googleapis — dead proxy, wrong protocol, or blocked by the local network"
         return out
     out["ok"] = True
     for url, parse in ((IPAPI_URL, _parse_ipapi), (IPWHOIS_URL, _parse_ipwhois)):
         try:
-            r = subprocess.run(["curl", "-s", "--max-time", str(timeout),
-                                "-x", px, url], capture_output=True, text=True)
+            r = subprocess.run([curl_bin, "-q", "-s", "--max-time", str(timeout), url],
+                               env=c_env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             geo = parse(r.stdout)
             if geo:
                 out.update(geo)
@@ -3418,7 +3666,11 @@ def main():
     db = load_proxy_db()
     if db.get("proxies") or db.get("shim_path"):
         try:
+            keys = ("shim_path", "real_path", "orig_path", "win_python")
+            prev = [db.get(k) for k in keys]
             install_shim(db)  # repair the shim if `agy update` replaced it
+            if [db.get(k) for k in keys] != prev:
+                save_proxy_db(db)
             write_proxy_env(db)  # keep proxy.env in step with this version's shim
         except Exception:
             pass
@@ -3436,7 +3688,7 @@ def main():
             switch_to(name)
             print(f"switched to '{name}' ({decode_email(live_token())})")
             warn_running_agy()
-            agy = shutil.which("agy")
+            agy = which_cmd("agy")
             if agy and IS_WIN:
                 # Windows exec* spawns a child and exits at once, leaving the
                 # shell and agy fighting over the console — run it and wait

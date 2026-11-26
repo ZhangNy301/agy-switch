@@ -111,10 +111,20 @@ On Windows (PowerShell):
 agy-switch proxy off
 $bin = "$env:LOCALAPPDATA\agy\bin"   # wherever agy.exe lives
 if (Test-Path "$bin\agy.real.exe") {
-    Remove-Item "$bin\agy.exe", "$bin\agy.cmd" -ErrorAction SilentlyContinue   # the shim
-    Rename-Item "$bin\agy.real.exe" agy.exe
+    # put agy.real.exe back only if agy.exe is missing (agy.cmd shim) or is still
+    # the shim; if `agy update` already wrote a newer agy.exe, keep that one
+    $isShim = -not (Test-Path "$bin\agy.exe") -or
+        (Select-String -Path "$bin\agy.exe" -SimpleMatch "agy-switch proxy shim" -Quiet)
+    if ($isShim) {
+        Move-Item -Force "$bin\agy.real.exe" "$bin\agy.exe"
+    } else {
+        Remove-Item "$bin\agy.real.exe"
+    }
+    Remove-Item "$bin\agy.cmd" -ErrorAction SilentlyContinue
 }
-npm uninstall -g agy-switch          # or: Remove-Item -Recurse "$env:LOCALAPPDATA\agy-switch"
+npm uninstall -g agy-switch          # or, if installed via install.ps1:
+# Remove-Item -Recurse "$env:LOCALAPPDATA\agy-switch"
+# and remove "$env:LOCALAPPDATA\agy-switch\bin" from your user PATH
 Remove-Item -Recurse "$env:USERPROFILE\.local\share\agy-switch"
 ```
 
