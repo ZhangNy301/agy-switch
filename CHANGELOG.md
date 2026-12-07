@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - **Windows support.** agy on Windows keeps its login in the Credential
   Manager (`gemini:antigravity`, raw token JSON with `id_token_email`).

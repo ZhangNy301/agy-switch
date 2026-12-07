@@ -20,9 +20,9 @@
 
 ## 环境要求
 
-- Linux 或 macOS
-- Python 3.7+（大多数系统自带）
-- `curl`（用于代理探测和协议识别）
+- Linux、macOS 或 Windows 10+
+- Python 3.7+（大多数 Linux/macOS 系统自带；Windows：`winget install Python.Python.3.12`）
+- `curl`（用于代理探测和协议识别；Windows 10+ 自带）
 - [Antigravity CLI](https://github.com/google/antigravity) 本体
 
 ## 安装
@@ -39,7 +39,13 @@ npm install -g agy-switch
 curl -fsSL https://raw.githubusercontent.com/ZhangNy301/agy-switch/main/install.sh | bash
 ```
 
-两种方式都会提供 `agy-switch` 和它的缩写别名 `asw`。请确保 `~/.local/bin` 在你的 `PATH` 里（如果不在，安装器会提示你）。
+**Windows（PowerShell，不需要 Node.js）：**
+
+```powershell
+irm https://raw.githubusercontent.com/ZhangNy301/agy-switch/main/install.ps1 | iex
+```
+
+以上方式都会提供 `agy-switch` 和它的缩写别名 `asw`。在 Linux/macOS 上请确保 `~/.local/bin` 在你的 `PATH` 里（如果不在，安装器会提示你）；Windows 安装器会自动把 `%LOCALAPPDATA%\agy-switch\bin` 加入你的用户 `PATH`。
 
 ## 快速上手
 
@@ -81,6 +87,15 @@ asw                  # 选账号 → Enter → 直接进入 agy
 - **SOCKS 代理经本地转换代理（bridge）转发。** agy 运行的所有命令（shell 命令、`gh`、`git`、`npm` 等）都会继承代理环境变量，而很多工具不认 `socks5h://`：`gh` 等用 Go ≤ 1.22 编译的程序会报 `error connecting to socks5h`，npm 和 Node 根本不支持 SOCKS。因此当前代理是 SOCKS 时，shim 改为导出 `http://agy-switch:<token>@127.0.0.1:<端口>`：一个按需启动的小 HTTP 代理，把每个请求经你的 SOCKS 代理转发出去，域名交给远端解析（与 `socks5h` 相同）。它只监听本机，需要每台机器随机生成的 token（共用主机上的其他用户无法蹭用你的代理），重启后端口不变，修改代理配置无需重启 agy，空闲且没有 agy 在运行时自动退出。SOCKS 账号密码不会出现在子进程的环境变量里。用 `agy-switch bridge status` / `stop` 查看或停止，日志在 `~/.local/share/agy-switch/bridge.log`。
 - 额度读取自 agy 的本地状态并后台刷新；刷新失败时显示缓存值。
 
+### Windows
+
+- agy 在 Windows 上把登录凭证存在 **Windows 凭据管理器**（通用凭据 `gemini:antigravity`）；agy-switch 会直接读写该条目。与 agy 自身一致，写入时会保存 `id_token_email` 而非完整的 `id_token`，确保不超过凭据管理器 2560 字节的上限。
+- 数据存放在 `%USERPROFILE%\.local\share\agy-switch\`。
+- 代理 shim：`agy.exe` 会被重命名为 `agy.real.exe`，并由一个小型 `agy.exe` 启动器取而代之（构建方式类似 pip 的命令行入口）。它完成与 Linux/macOS bash shim 相同的事（代理环境变量、有效期、网络检查、账号重申、SOCKS bridge）；因为它是真正的 `.exe`，任何不经过 shell 直接启动 `agy` 的工具（Node、Python、编辑器等）都能继续正常工作。若环境中没有 pip，则会回退为 `agy.cmd`（仅 shell 和支持 `.cmd` 的工具可直接启动）。当 `agy` 更新覆盖了 shim 后，下次运行 `agy-switch` 会自动将其重新移回 shim 后面。
+- shim 和 `agy-switch` 启动器在安装有 `py` 启动器时会优先通过 `py` 调用 Python，因此升级 Python 版本后仍可继续使用。
+- 如果 Windows 凭据管理器拒绝写入，切换会直接报错停止：agy 在 Windows 上优先读取凭据管理器，降级写入 token 文件只会导致 agy 继续停留在上一个账号。
+- 请使用 Windows Terminal、PowerShell 或 `cmd`。Git Bash 的 mintty 不是标准 Windows 控制台，交互式选择器无法在其中启动——可改用 `agy-switch ls` / `agy-switch use <名字>`。
+
 ## 卸载
 
 ```bash
@@ -88,6 +103,29 @@ agy-switch proxy off            # 停止注入代理
 npm uninstall -g agy-switch     # 或：rm ~/.local/bin/agy-switch ~/.local/bin/asw
 rm -rf ~/.local/share/agy-switch
 # 如果 ~/.local/bin/agy 是 agy-switch 的 shim（文件头有注明），一并删除
+```
+
+Windows（PowerShell）：
+
+```powershell
+agy-switch proxy off
+$bin = "$env:LOCALAPPDATA\agy\bin"   # agy.exe 所在目录
+if (Test-Path "$bin\agy.real.exe") {
+    # 仅当 agy.exe 不存在（agy.cmd shim 场景）或仍是 shim 时才还原 agy.real.exe；
+    # 如果 `agy update` 已经写入了新版 agy.exe，则保留新版
+    $isShim = -not (Test-Path "$bin\agy.exe") -or
+        (Select-String -Path "$bin\agy.exe" -SimpleMatch "agy-switch proxy shim" -Quiet)
+    if ($isShim) {
+        Move-Item -Force "$bin\agy.real.exe" "$bin\agy.exe"
+    } else {
+        Remove-Item "$bin\agy.real.exe"
+    }
+    Remove-Item "$bin\agy.cmd" -ErrorAction SilentlyContinue
+}
+npm uninstall -g agy-switch          # 若通过 install.ps1 安装，则改为：
+# Remove-Item -Recurse "$env:LOCALAPPDATA\agy-switch"
+# 并从用户 PATH 中移除 "$env:LOCALAPPDATA\agy-switch\bin"
+Remove-Item -Recurse "$env:USERPROFILE\.local\share\agy-switch"
 ```
 
 ## 参与贡献
