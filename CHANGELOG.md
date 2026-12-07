@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased
+
+- **Windows support.** agy on Windows keeps its login in the Credential
+  Manager (`gemini:antigravity`, raw token JSON with `id_token_email`).
+  agy-switch now reads and writes that item through `advapi32`. Writes drop
+  the bulky `id_token`, so the item stays under the 2560-byte cap.
+- Interactive picker and proxy manager run on the Windows console (msvcrt
+  key input, ANSI turned on, UTF-8 output)
+- Proxy shim on Windows: `agy.exe` → `agy.real.exe`, with a small `agy.exe`
+  launcher in its place (pip's console-script launcher) that runs a Python
+  port of the bash shim, so tools that start `agy` without a shell keep
+  working; falls back to `agy.cmd` without pip; repaired after agy updates.
+  Shims start Python via `py -3` when available (checked to really run
+  Python 3.7+, then remembered in `proxy.json`), and use 8.3 short paths in
+  `.cmd` files so non-ASCII user folders work. Where a folder has no 8.3
+  name, the `.cmd` is written as UTF-8 and puts the console code page back
+  when it exits
+- An `agy update` that lands while agy is running moves the busy
+  `agy.real.exe` aside and still puts the shim back. The old copy is deleted
+  once it exits, and if the move fails agy-switch says so instead of
+  silently leaving agy unshimmed
+- `py`, `curl`, `tasklist`, `powershell`, `chcp` and `agy` are looked up on
+  `PATH` (and in System32) only, never in the current folder, so running
+  agy-switch or the shim in an untrusted folder can't start a planted binary
+- Proxy credentials reach `curl` through its environment, not its command
+  line, where other processes could read them. curl runs with `-q`, so a
+  `proxy` line in `~/.curlrc` can't replace the proxy being tested
+- Login and logout stop with an error if the Credential Manager refuses to
+  remove the current login. If a cancelled login can't put the old one back,
+  it says to run `agy-switch use _last`
+- Background `tasklist`, `powershell` and `curl` calls no longer flash a
+  console window, and a failed `tasklist` no longer stops a running bridge
+- Switching stops with an error if the Credential Manager refuses the write,
+  instead of falling back to a token file agy on Windows doesn't read
+- Fix: client secrets scanned from the agy binary are cut to their fixed
+  length (`GOCSPX-` + 28). The open-ended match picked up trailing bytes on
+  Windows builds, so every token refresh failed with `invalid_client`
+- Switching no longer carries the previous account's `id_token` /
+  `id_token_email` over when the new profile has none (all platforms)
+- SOCKS bridge on Windows: detached spawn, msvcrt file lock, exclusive port
+  bind, and a process check via CIM
+- `asw` → Enter on Windows runs agy and waits (exec there would leave the
+  shell and agy fighting over the console)
+- npm launcher finds Python via `py -3` on Windows; new `install.ps1`, which
+  updates the user `PATH` in the registry without flattening `%VAR%` entries
+- Emails now also come from `id_token_email` when a token has no `id_token`
+- curl probes use the platform null device (System32 `curl.exe` can't write
+  `/dev/null`)
+- CI smoke tests on Linux, macOS and Windows (`tests/`)
+
 ## 1.0.6
 
 - Fix tools run inside agy breaking behind a SOCKS proxy. The shim exported
