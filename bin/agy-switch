@@ -152,7 +152,7 @@ PROXY_ENV = os.path.join(STORE, "proxy.env")
 NETCHECK = os.path.join(STORE, ".netcheck")
 CURRENT = os.path.join(STORE, "current")  # profile name of the last switch/login
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 # username of the local SOCKS bridge's proxy URL (see "socks bridge" below)
 BRIDGE_USER = "agy-switch"
@@ -720,9 +720,11 @@ def post(access_token, endpoint, payload=None):
 def fetch_quota(access_token):
     """One call: subscription tier + 5h/weekly buckets for Gemini and Claude."""
     out = {}
+    project = None
     try:
         lc = post(access_token, "/v1internal:loadCodeAssist",
                   {"metadata": {"ideType": "ANTIGRAVITY", "pluginType": "GEMINI"}})
+        project = lc.get("cloudaicompanionProject")
         paid = lc.get("paidTier") or {}
         pid = paid.get("id", "").lower()
         if "ultra" in pid:
@@ -764,6 +766,34 @@ def fetch_quota(access_token):
         out["host"] = CLOUDCODE  # cache is only valid for the endpoint that produced it
     except Exception:
         pass
+    # Fallback: Google's retrieveUserQuotaSummary omits the "Gemini Models" group
+    # for some tiers (e.g. Ultra). retrieveUserQuota still exposes per-model 5h
+    # remainingFraction + resetTime for those models.
+    if project and ("gemini_5h" not in out or "claude_5h" not in out):
+        try:
+            rq = post(access_token, "/v1internal:retrieveUserQuota", {"project": project})
+            best = {}  # key -> (min_remaining_fraction, reset_time)
+            for b in rq.get("buckets", []):
+                mid = (b.get("modelId") or "").lower()
+                frac = b.get("remainingFraction")
+                if not isinstance(frac, (int, float)):
+                    continue
+                if "gemini" in mid:
+                    key = "gemini"
+                elif "claude" in mid:
+                    key = "claude"
+                else:
+                    continue
+                prev = best.get(key)
+                if prev is None or frac < prev[0]:
+                    best[key] = (frac, b.get("resetTime"))
+            for key, (frac, reset) in best.items():
+                if f"{key}_5h" not in out:
+                    out[f"{key}_5h"] = frac
+                    out[f"{key}_5h_reset"] = reset
+                    out["host"] = CLOUDCODE
+        except Exception:
+            pass
     return out
 
 
@@ -1341,7 +1371,8 @@ def bucket_cell(q, key, reserve=0):
     filled = round(frac * BAR_W)
     color = GREEN if frac >= 0.5 else YELLOW if frac >= 0.2 else RED
     bar = f"{color}{'█' * filled}{GRAY}{'░' * (BAR_W - filled)}{RESET}"
-    pct = f"{round(frac * 100):>3}%"
+    pct_val = min(99, round(frac * 100)) if frac < 0.999 else 100
+    pct = f"{pct_val:>3}%"
     reset = f" ↻{rel_time(parse_ts(q.get(f'{key}_reset')))}" if frac < 0.999 else ""
     if reserve:
         reset = reset.ljust(reserve)
@@ -1528,31 +1559,47 @@ def tui(action="switch"):
         die("no accounts yet — run: agy-switch login")
 
     active = active_profile_name()
+    spinner = ("|", "/", "-", "\\") if IS_WIN else ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
     state = {
         "sel": names.index(active) if active in names else 0,  # cursor on current account
         "quota": {n: cached_quota(load_meta().get(n, {})) for n in names},
         "stale": set(),
+        "refreshing": set(),
+        "refreshed_at": None,
+        "spin": 0,
         "switched": None,
     }
     lock = threading.Lock()
 
     def refresh_worker(name, force):
-        q, fresh = quota_for_profile(name, force=force)
-        with lock:
-            if q:
-                state["quota"][name] = q
-            if not fresh:
-                state["stale"].add(name)
-            else:
-                state["stale"].discard(name)
-                # a refresh may have rewritten id_token (agy never updates it
-                # itself) — re-decode so a mis-cached email corrects itself
-                if name in static:
-                    email = decode_email(load_json(profile_path(name)) or {})
-                    static[name] = (email, static[name][1])
+        try:
+            q, fresh = quota_for_profile(name, force=force)
+            with lock:
+                if q:
+                    state["quota"][name] = q
+                if not fresh:
+                    state["stale"].add(name)
+                else:
+                    state["stale"].discard(name)
+                    # a refresh may have rewritten id_token (agy never updates it
+                    # itself) — re-decode so a mis-cached email corrects itself
+                    if name in static:
+                        email = decode_email(load_json(profile_path(name)) or {})
+                        static[name] = (email, static[name][1])
+        finally:
+            with lock:
+                state["refreshing"].discard(name)
+                if not state["refreshing"]:
+                    state["refreshed_at"] = datetime.now().strftime("%H:%M:%S")
 
     def kick_refresh(force=False):
-        for n in names:
+        to_start = []
+        with lock:
+            for n in names:
+                if n not in state["refreshing"]:
+                    state["refreshing"].add(n)
+                    to_start.append(n)
+        for n in to_start:
             threading.Thread(target=refresh_worker, args=(n, force), daemon=True).start()
 
     # static row data: only quota changes while the TUI is open
@@ -1571,7 +1618,12 @@ def tui(action="switch"):
         with lock:
             quotas = {k: dict(v) for k, v in state["quota"].items()}
             stale = set(state["stale"])
+            refreshing = set(state["refreshing"])
+            refreshed_at = state["refreshed_at"]
             sel = state["sel"]
+            spin = state["spin"]
+            if refreshing:
+                state["spin"] = (spin + 1) % len(spinner)
         out = [f"{ESC}[H{ESC}[2J"]  # home + clear
         hints = ("↑/↓ move · Enter switch · r refresh quota · q quit" if action == "switch"
                  else "↑/↓ move · Enter select · q quit")
@@ -1584,9 +1636,16 @@ def tui(action="switch"):
                 # reverse-video the header, keeping inner colors alive
                 lines[0] = REV + lines[0].replace(RESET, RESET + REV) + RESET
             out.append("\r\n".join(lines) + "\r\n\r\n")
-        if stale:
-            out.append(f"{DIM}(quota for {', '.join(sorted(stale))} "
-                       f"could not be refreshed — showing cached values){RESET}\r\n")
+        if refreshing:
+            done = len(names) - len(refreshing)
+            sp = spinner[spin]
+            out.append(f" {CYAN}{sp}{RESET} {DIM}refreshing quota ({done}/{len(names)})...{RESET}\r\n")
+        elif stale:
+            out.append(f" {YELLOW}⚠{RESET} {DIM}quota for {', '.join(sorted(stale))} "
+                       f"could not be refreshed — showing cached values{RESET}\r\n")
+        elif refreshed_at and action == "switch":
+            check_mark = "ok" if IS_WIN else "✓"
+            out.append(f" {GREEN}{check_mark}{RESET} {DIM}quota updated {refreshed_at}{RESET}\r\n")
         sys.stdout.write("".join(out))
         sys.stdout.flush()
 
@@ -1596,8 +1655,10 @@ def tui(action="switch"):
         sys.stdout.write(f"{ESC}[?1049h{ESC}[?25l")  # alt screen, hide cursor
         render()
         while True:
-            if not term.wait(0.5):
-                render()  # pick up background quota refreshes
+            with lock:
+                is_busy = bool(state["refreshing"])
+            if not term.wait(0.1 if is_busy else 0.5):
+                render()  # animate spinner / pick up background quota refreshes
                 continue
             k = term.key()
             if k == "up":

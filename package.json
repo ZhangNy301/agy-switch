@@ -1,6 +1,6 @@
 {
   "name": "agy-switch",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Multi-account manager for Antigravity CLI (agy) on Linux, macOS and Windows: switch Google accounts, view model quotas, and route agy through managed proxies",
   "keywords": [
     "agy",

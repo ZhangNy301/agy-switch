@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+- Fix missing Gemini 5h quota on accounts where Google's `retrieveUserQuotaSummary` omits the Gemini group (e.g. Ultra): fall back to `retrieveUserQuota` using the account's `cloudaicompanionProject` to populate the 5h remaining fraction and reset countdown (all platforms: Linux, macOS, Windows)
+- Add live refresh spinner and completion timestamp (`quota updated HH:MM:SS`) in the interactive TUI when loading or pressing `r`
+- Fix quota percentage rounding when usage is just below 100% (`0.995 <= frac < 0.999`): cap at `99%` whenever a reset countdown is shown so it no longer displays `100% ↻...`
+
 ## 1.1.0
 
 - **Windows support.** agy on Windows keeps its login in the Credential
