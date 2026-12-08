@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.2
+
+- Fix missing Gemini 5h and weekly quota on current `agy` CLI versions (e.g. Ultra accounts with Gemini 4): update the API `User-Agent` from legacy `antigravity/1.2.9` to `antigravity/cli/<installed-agy-version>` (detected from `agy --version`, falling back to `1.5.26`). Now matches `agy`'s `/usage` output for both 5h and weekly limits across Linux, macOS, and Windows
+- Restrict the `retrieveUserQuota` fallback to when `retrieveUserQuotaSummary` itself fails, so accounts without a Claude tier (such as Pro Trial) don't get a spurious Claude bar
+
 ## 1.1.1
 
 - Fix missing Gemini 5h quota on accounts where Google's `retrieveUserQuotaSummary` omits the Gemini group (e.g. Ultra): fall back to `retrieveUserQuota` using the account's `cloudaicompanionProject` to populate the 5h remaining fraction and reset countdown (all platforms: Linux, macOS, Windows)

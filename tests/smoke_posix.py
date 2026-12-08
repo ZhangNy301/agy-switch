@@ -69,24 +69,38 @@ check("TUI switched to alice", "switched to 'alice'" in text)
 live = json.load(open(f"{home}/.gemini/antigravity-cli/antigravity-oauth-token"))
 check("live token is alice", live["token"]["refresh_token"] == "rt-alice")
 
-# Unit checks for fetch_quota() fallback + bucket_cell() rounding
+# Unit checks for _agy_user_agent(), fetch_quota() fallback + bucket_cell() rounding
 import importlib.machinery, importlib.util
 _loader = importlib.machinery.SourceFileLoader("agy_switch_mod", SCRIPT)
 _spec = importlib.util.spec_from_loader("agy_switch_mod", _loader)
 _m = importlib.util.module_from_spec(_spec)
 _loader.exec_module(_m)
 
-# 1. retrieveUserQuotaSummary omits Gemini (e.g. Ultra) -> falls back to retrieveUserQuota
+# 0. _agy_user_agent() uses `antigravity/cli/<ver>` (detected from agy --version, or fallback)
+_orig_real_bin = _m.real_agy_binary
+_fake_agy = os.path.join(home, "fake-agy")
+open(_fake_agy, "w").write("#!/bin/sh\necho 1.9.42\n")
+os.chmod(_fake_agy, 0o755)
+try:
+    _m._AGY_UA = None
+    _m.real_agy_binary = lambda: _fake_agy
+    check("_agy_user_agent detects installed agy version", _m._agy_user_agent() == "antigravity/cli/1.9.42")
+    _m._AGY_UA = None
+    _m.real_agy_binary = lambda: None
+    check("_agy_user_agent falls back to antigravity/cli/<default>",
+          _m._agy_user_agent().startswith("antigravity/cli/"))
+finally:
+    _m._AGY_UA = None
+    _m.real_agy_binary = _orig_real_bin
+
+# 1. retrieveUserQuotaSummary fails -> falls back to retrieveUserQuota
 _calls = []
-def _fake_post_ultra(token, endpoint, payload=None):
+def _fake_post_summary_fail(token, endpoint, payload=None):
     _calls.append((endpoint, payload))
     if endpoint == "/v1internal:loadCodeAssist":
         return {"paidTier": {"id": "g1-ultra-lite-tier"}, "cloudaicompanionProject": "aicode-consumers"}
     if endpoint == "/v1internal:retrieveUserQuotaSummary":
-        return {"groups": [{"displayName": "Claude and GPT models", "buckets": [
-            {"window": "5h", "remainingFraction": 1},
-            {"window": "weekly", "remainingFraction": 1},
-        ]}]}
+        raise OSError("summary unavailable")
     if endpoint == "/v1internal:retrieveUserQuota":
         return {"buckets": [
             {"modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.96, "resetTime": "2099-01-01T05:00:00Z"},
@@ -96,36 +110,42 @@ def _fake_post_ultra(token, endpoint, payload=None):
     raise AssertionError(f"unexpected endpoint {endpoint}")
 
 _orig_post = _m.post
-_m.post = _fake_post_ultra
+_orig_sleep = _m.time.sleep
+_m.time.sleep = lambda _: None
+_m.post = _fake_post_summary_fail
 try:
     _q = _m.fetch_quota("fake-token")
 finally:
     _m.post = _orig_post
-check("fetch_quota fallback fills gemini_5h from retrieveUserQuota",
+    _m.time.sleep = _orig_sleep
+check("fetch_quota fallback fills gemini_5h when summary fails",
       _q.get("tier") == "Ultra" and _q.get("gemini_5h") == 0.96
       and _q.get("gemini_5h_reset") == "2099-01-01T05:00:00Z"
-      and _q.get("claude_5h") == 1 and _q.get("host") == _m.CLOUDCODE)
+      and _q.get("host") == _m.CLOUDCODE)
 
-# 2. retrieveUserQuotaSummary has both Gemini & Claude -> no extra retrieveUserQuota call
+# 2. retrieveUserQuotaSummary succeeds (even with 1 group like Pro Trial) -> trusts summary, no fallback
 _calls2 = []
-def _fake_post_pro(token, endpoint, payload=None):
+def _fake_post_pro_trial(token, endpoint, payload=None):
     _calls2.append(endpoint)
     if endpoint == "/v1internal:loadCodeAssist":
         return {"paidTier": {"id": "g1-pro-tier"}, "cloudaicompanionProject": "aicode-consumers"}
     if endpoint == "/v1internal:retrieveUserQuotaSummary":
         return {"groups": [
-            {"displayName": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.99}]},
-            {"displayName": "Claude and GPT models", "buckets": [{"window": "5h", "remainingFraction": 1.0}]},
+            {"displayName": "Gemini Models", "buckets": [
+                {"window": "5h", "remainingFraction": 0.99},
+                {"window": "weekly", "remainingFraction": 0.98},
+            ]},
         ]}
     raise AssertionError(f"should not call {endpoint}")
 
-_m.post = _fake_post_pro
+_m.post = _fake_post_pro_trial
 try:
     _q2 = _m.fetch_quota("fake-token")
 finally:
     _m.post = _orig_post
-check("fetch_quota skips retrieveUserQuota when summary has both",
-      _q2.get("gemini_5h") == 0.99 and "/v1internal:retrieveUserQuota" not in _calls2)
+check("fetch_quota trusts summary groups without fallback",
+      _q2.get("gemini_5h") == 0.99 and _q2.get("gemini_weekly") == 0.98
+      and "claude_5h" not in _q2 and "/v1internal:retrieveUserQuota" not in _calls2)
 
 # 3. bucket_cell never shows 100% together with a reset countdown
 _cell_used = _m.bucket_cell({"gemini_5h": 0.996, "gemini_5h_reset": "2099-01-01T05:00:00Z"}, "gemini_5h")

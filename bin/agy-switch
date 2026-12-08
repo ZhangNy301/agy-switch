@@ -152,7 +152,7 @@ PROXY_ENV = os.path.join(STORE, "proxy.env")
 NETCHECK = os.path.join(STORE, ".netcheck")
 CURRENT = os.path.join(STORE, "current")  # profile name of the last switch/login
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 # username of the local SOCKS bridge's proxy URL (see "socks bridge" below)
 BRIDGE_USER = "agy-switch"
@@ -710,11 +710,43 @@ def ensure_fresh_token(profile_path, force=False):
     return tok
 
 
+_AGY_UA = None
+_AGY_UA_LOCK = threading.Lock()
+_DEFAULT_AGY_CLI_VER = "1.5.26"
+
+
+def _agy_user_agent():
+    """User-Agent matching agy's own `antigravity/cli/<version>` format.
+    Google's retrieveUserQuotaSummary uses this to return the CLI's current
+    model groups (including Gemini 4 5h + weekly buckets); an outdated
+    two-part UA like `antigravity/1.2.9` omits Gemini Models on Ultra tiers."""
+    global _AGY_UA
+    with _AGY_UA_LOCK:
+        if _AGY_UA is not None:
+            return _AGY_UA
+        ver = _DEFAULT_AGY_CLI_VER
+        agy = real_agy_binary()
+        if agy:
+            try:
+                r = subprocess.run(
+                    [agy, "--version"], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=3,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if r.returncode == 0:
+                    m = re.search(r"\d+\.\d+\.\d+", r.stdout or "")
+                    if m:
+                        ver = m.group(0)
+            except Exception:
+                pass
+        _AGY_UA = f"antigravity/cli/{ver}"
+        return _AGY_UA
+
+
 def post(access_token, endpoint, payload=None):
     return _json_call(CLOUDCODE + endpoint, json.dumps(payload or {}).encode(),
                       {"Authorization": f"Bearer {access_token}",
                        "Content-Type": "application/json",
-                       "User-Agent": "antigravity/1.2.9"})
+                       "User-Agent": _agy_user_agent()})
 
 
 def fetch_quota(access_token):
@@ -766,10 +798,10 @@ def fetch_quota(access_token):
         out["host"] = CLOUDCODE  # cache is only valid for the endpoint that produced it
     except Exception:
         pass
-    # Fallback: Google's retrieveUserQuotaSummary omits the "Gemini Models" group
-    # for some tiers (e.g. Ultra). retrieveUserQuota still exposes per-model 5h
-    # remainingFraction + resetTime for those models.
-    if project and ("gemini_5h" not in out or "claude_5h" not in out):
+    # Fallback only if retrieveUserQuotaSummary itself failed; when it succeeds,
+    # its groups are authoritative for the account's tier (e.g. Pro Trial has
+    # Gemini only and no Claude group).
+    if project and "host" not in out:
         try:
             rq = post(access_token, "/v1internal:retrieveUserQuota", {"project": project})
             best = {}  # key -> (min_remaining_fraction, reset_time)
