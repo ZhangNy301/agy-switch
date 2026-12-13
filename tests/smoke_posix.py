@@ -153,4 +153,115 @@ _cell_full = _m.bucket_cell({"gemini_5h": 1.0, "gemini_5h_reset": "2099-01-01T05
 check("bucket_cell caps <0.999 at 99% with countdown", "99%" in _cell_used and "↻" in _cell_used)
 check("bucket_cell shows 100% without countdown when full", "100%" in _cell_full and "↻" not in _cell_full)
 
+# 4. Linux Secret Service detection + CRUD (mocked)
+_orig_win, _orig_linux = _m.IS_WIN, _m.IS_LINUX
+_orig_ssh, _orig_dbus = _m.ssh_detected, _m._linux_has_dbus
+_orig_which, _orig_st_run = _m.which_cmd, _m._st_run
+try:
+    _m.IS_WIN, _m.IS_LINUX = False, True
+    _m.ssh_detected = lambda: False
+    _m._linux_has_dbus = lambda: True
+    _m.which_cmd = lambda cmd: "/usr/bin/secret-tool" if cmd == "secret-tool" else None
+    _m._USE_KC = None
+    check("linux use_keychain enabled with dbus + secret-tool", _m.use_keychain() is True)
+    check("linux kc_store_name", _m.kc_store_name() == "Linux Secret Service")
+
+    _m.ssh_detected = lambda: True
+    _m._USE_KC = None
+    check("linux use_keychain disabled over SSH", _m.use_keychain() is False)
+
+    _m.ssh_detected = lambda: False
+    _m._linux_has_dbus = lambda: False
+    _m._USE_KC = None
+    check("linux use_keychain disabled without dbus", _m.use_keychain() is False)
+
+    _m._linux_has_dbus = lambda: True
+    _m.which_cmd = lambda cmd: None
+    _m._USE_KC = None
+    check("linux use_keychain disabled without secret-tool", _m.use_keychain() is False)
+
+    # _linux_has_dbus checks DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR/bus
+    _m._linux_has_dbus = _orig_dbus
+    _saved_env = {k: os.environ.get(k) for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")}
+    try:
+        os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        _fake_xdg = os.path.join(home, "xdg")
+        os.makedirs(_fake_xdg, exist_ok=True)
+        os.environ["XDG_RUNTIME_DIR"] = _fake_xdg
+        check("_linux_has_dbus false when bus absent", _m._linux_has_dbus() is False)
+        open(os.path.join(_fake_xdg, "bus"), "w").close()
+        check("_linux_has_dbus true via XDG_RUNTIME_DIR/bus", _m._linux_has_dbus() is True)
+        os.environ.pop("XDG_RUNTIME_DIR", None)
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/fake"
+        check("_linux_has_dbus true via DBUS_SESSION_BUS_ADDRESS", _m._linux_has_dbus() is True)
+    finally:
+        for k, v in _saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # kc_read_raw / kc_read_cred / kc_write / kc_delete
+    _store = {}
+    def _fake_st(args, stdin=None):
+        cmd = args[0]
+        if cmd == "lookup":
+            if "k" in _store:
+                return 0, _store["k"] + "\n", ""
+            return 1, "", ""
+        if cmd == "store":
+            _store["k"] = stdin
+            return 0, "", ""
+        if cmd == "clear":
+            if _store.pop("k", None) is None:
+                return 1, "", ""
+            return 0, "", ""
+        return 1, "", "unexpected"
+
+    _m._st_run = _fake_st
+    _m.KC_DEGRADED = ""
+    check("linux kc_read_raw absent is clean", _m.kc_read_raw() is None and _m.KC_DEGRADED == "")
+    check("linux kc_delete absent returns True", _m.kc_delete() is True and _m.KC_DEGRADED == "")
+    _tok = {"token": {"refresh_token": "rt-linux-1", "access_token": "at-1"}, "id_token_email": "u@ex.com"}
+    check("linux kc_write round-trips", _m.kc_write(_tok) is True and _m.KC_DEGRADED == "")
+    _got, _style = _m.kc_read_cred()
+    check("linux kc_read_cred returns written token", _style == "keychain" and _got["token"]["refresh_token"] == "rt-linux-1")
+    check("linux kc_delete removes item", _m.kc_delete() is True and _m.kc_read_raw() is None)
+
+    # Error degradation when stderr is non-empty
+    _m._st_run = lambda args, stdin=None: (1, "", "Cannot autolaunch D-Bus")
+    _m.KC_DEGRADED = ""
+    check("linux kc_read_raw error sets KC_DEGRADED", _m.kc_read_raw() is None and "D-Bus" in _m.KC_DEGRADED)
+    _m.KC_DEGRADED = ""
+    check("linux kc_delete error returns False", _m.kc_delete() is False and "D-Bus" in _m.KC_DEGRADED)
+finally:
+    _m.IS_WIN, _m.IS_LINUX = _orig_win, _orig_linux
+    _m.ssh_detected, _m._linux_has_dbus = _orig_ssh, _orig_dbus
+    _m.which_cmd, _m._st_run = _orig_which, _orig_st_run
+    _m._USE_KC = None
+    _m.KC_DEGRADED = ""
+
+# 5. adopt_live_if_orphan ignores leftover _last.json
+_adopt_home = tempfile.mkdtemp()
+_orig_store, _orig_profiles, _orig_meta, _orig_cur = _m.STORE, _m.PROFILES, _m.META_FILE, _m.CURRENT
+_orig_live_cred, _orig_ensure, _orig_quota = _m.live_cred, _m.ensure_fresh_token, _m.quota_for_profile
+try:
+    _m.STORE = os.path.join(_adopt_home, "store")
+    _m.PROFILES = os.path.join(_m.STORE, "profiles")
+    _m.META_FILE = os.path.join(_m.STORE, "meta.json")
+    _m.CURRENT = os.path.join(_m.STORE, "current")
+    os.makedirs(_m.PROFILES, exist_ok=True)
+    _last_tok = {"token": {"refresh_token": "rt-old"}, "id_token": jwt("old@ex.com")}
+    json.dump(_last_tok, open(os.path.join(_m.PROFILES, "_last.json"), "w"))
+    _live_tok = {"token": {"refresh_token": "rt-new"}, "id_token": jwt("new@ex.com")}
+    _m.live_cred = lambda: ("keychain://gemini/antigravity", _live_tok, "keychain")
+    _m.ensure_fresh_token = lambda path, force=False: None
+    _m.quota_for_profile = lambda name: None
+    _adopted = _m.adopt_live_if_orphan()
+    check("adopt_live_if_orphan ignores _last.json",
+          _adopted == "new" and os.path.isfile(os.path.join(_m.PROFILES, "new.json")))
+finally:
+    _m.STORE, _m.PROFILES, _m.META_FILE, _m.CURRENT = _orig_store, _orig_profiles, _orig_meta, _orig_cur
+    _m.live_cred, _m.ensure_fresh_token, _m.quota_for_profile = _orig_live_cred, _orig_ensure, _orig_quota
+
 sys.exit(0 if ok else 1)
