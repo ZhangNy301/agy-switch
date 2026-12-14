@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.3
+
+- **Linux Secret Service keyring support (#9, thanks @xihale).** On Linux desktops with a reachable D-Bus session and `secret-tool` installed (`libsecret-tools` on Debian/Ubuntu, `libsecret` on Fedora/Arch), `agy-switch` and its proxy shim now read/write `agy`'s OAuth token directly in the Secret Service keyring (`service="gemini"`, `username="antigravity"`, raw JSON) instead of the token file. Headless, SSH, WSL, container, Termux, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` setups continue to use the token file; keyring failures degrade cleanly to the token file
+- Fix `adopt_live_if_orphan()` skipping first-login adoption when only a leftover `_last.json` snapshot exists (#9)
+
 ## 1.1.2
 
 - Fix missing Gemini 5h and weekly quota on current `agy` CLI versions (e.g. Ultra accounts with Gemini 4): update the API `User-Agent` from legacy `antigravity/1.2.9` to `antigravity/cli/<installed-agy-version>` (detected from `agy --version`, falling back to `1.5.26`). Now matches `agy`'s `/usage` output for both 5h and weekly limits across Linux, macOS, and Windows
