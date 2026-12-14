@@ -4,6 +4,8 @@
 # agy keeps one OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token;
 # on macOS with a GUI it instead lives in the login keychain (via go-keyring:
 # service "gemini", account "antigravity", value = base64-wrapped token JSON);
+# on Linux desktops it lives in the Secret Service keyring (service "gemini",
+# username "antigravity", value = raw token JSON);
 # on Windows it lives in the Credential Manager (generic credential
 # "gemini:antigravity", value = token JSON).
 # A "profile" is a snapshot of that credential. Switching = writing one back.
@@ -48,6 +50,7 @@ from datetime import datetime, timezone
 os.umask(0o077)
 
 IS_WIN = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
 
 
 def _win_console_setup():
@@ -135,6 +138,9 @@ LEGACY_LIVE = os.path.expanduser("~/.gemini/oauth_creds.json")
 # - macOS GUI desktops: login keychain (go-keyring shells out to
 #   /usr/bin/security). The secret is the same nested token JSON as the file,
 #   wrapped in a "go-keyring-base64:<base64>" envelope.
+# - Linux desktops: Secret Service keyring (attributes service="gemini",
+#   username="antigravity", read/written via `secret-tool`). The blob is raw
+#   token JSON (no envelope).
 # - Windows: Credential Manager, generic credential "gemini:antigravity". The
 #   blob is the raw token JSON (no envelope) and carries id_token_email in
 #   place of id_token — wincred caps a blob at 2560 bytes.
@@ -349,7 +355,7 @@ def replace_file(src, dst):
             time.sleep(0.05)
 
 
-# ------------------------------------------------------- macOS keychain store
+# --------------------------------------------------- OS credential store
 
 def ssh_detected():
     """agy switches to file-based token storage when it detects an SSH session
@@ -357,26 +363,64 @@ def ssh_detected():
     return any(os.environ.get(v) for v in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"))
 
 
+def _force_file_storage():
+    """True when AGY_CLI_FORCE_FILE_TOKEN_STORAGE forces file-based storage."""
+    v = (os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") or "").strip().lower()
+    return v not in ("", "0", "false")
+
+
+def _linux_keyring_bypassed():
+    """True in Linux environments where agy skips Secret Service (WSL,
+    containers, Termux)."""
+    return bool(
+        os.environ.get("WSL_DISTRO_NAME")
+        or os.environ.get("WSL_INTEROP")
+        or os.environ.get("TERMUX_VERSION")
+        or os.path.exists("/.dockerenv")
+        or os.path.exists("/run/.containerenv")
+    )
+
+
+def _linux_has_dbus():
+    """True when a D-Bus session bus is reachable for Secret Service."""
+    if os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return True
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    return bool(xdg and os.path.exists(os.path.join(xdg, "bus")))
+
+
 _USE_KC = None
 KC_DEGRADED = ""  # last keychain error, reported once by kc_warn()
+SECRET_TOOL_MAX_BYTES = 8192  # secret-tool store truncates stdin at 8192 bytes
 
 
 def use_keychain():
     """True when agy here stores its token in the OS credential store: the
-    macOS login keychain (darwin, a local GUI session, `security` present) or
-    the Windows Credential Manager (any local session)."""
+    macOS login keychain (darwin, a local GUI session, `security` present),
+    the Linux Secret Service keyring (linux, local D-Bus session, `secret-tool`
+    present, not WSL/container/Termux), or the Windows Credential Manager
+    (any local session)."""
     global _USE_KC
     if _USE_KC is None:
-        if IS_WIN:
-            _USE_KC = not ssh_detected() and _wincred() is not None
+        if _force_file_storage() or ssh_detected():
+            _USE_KC = False
+        elif IS_WIN:
+            _USE_KC = _wincred() is not None
+        elif IS_LINUX:
+            _USE_KC = (not _linux_keyring_bypassed() and _linux_has_dbus()
+                       and which_cmd("secret-tool") is not None)
         else:
-            _USE_KC = (sys.platform == "darwin" and not ssh_detected()
+            _USE_KC = (sys.platform == "darwin"
                        and which_cmd("security") is not None)
     return _USE_KC
 
 
 def kc_store_name():
-    return "Windows Credential Manager" if IS_WIN else "macOS keychain"
+    if IS_WIN:
+        return "Windows Credential Manager"
+    if IS_LINUX:
+        return "Linux Secret Service"
+    return "macOS keychain"
 
 
 # ---------------------------------------------- Windows Credential Manager
@@ -495,11 +539,32 @@ def _kc_run(args, stdin=None):
         return 1, "", str(e)
 
 
+def _st_run(args, stdin=None):
+    """Run libsecret's `secret-tool`. Returns (rc, stdout, stderr); failures
+    degrade to file storage instead of crashing."""
+    try:
+        kw = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
+        r = subprocess.run(["secret-tool"] + args, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=15, **kw)
+        return r.returncode, r.stdout, r.stderr
+    except Exception as e:
+        return 1, "", str(e)
+
+
 def kc_read_raw():
     """Secret string of agy's keychain item, or None when absent/unreadable."""
     global KC_DEGRADED
     if IS_WIN:
         rc, out, err = _wincred_read()
+    elif IS_LINUX:
+        rc, out, err = _st_run(["lookup", "--", "service", KEYCHAIN_SERVICE,
+                                "username", KEYCHAIN_ACCOUNT])
+        if rc != 0:
+            # secret-tool lookup exits 1 with empty stderr when absent
+            if err.strip() or rc not in (0, 1):
+                KC_DEGRADED = err.strip() or f"secret-tool exited {rc}"
+            return None
+        return out.rstrip("\n")
     else:
         rc, out, err = _kc_run(["find-generic-password", "-s", KEYCHAIN_SERVICE,
                                 "-a", KEYCHAIN_ACCOUNT, "-w"])
@@ -548,6 +613,16 @@ def kc_write(nested):
     base.update(nested)
     if IS_WIN:
         rc, err = _wincred_write(_wincred_blob(base))
+    elif IS_LINUX:
+        payload = json.dumps(base)
+        if len(payload.encode("utf-8")) >= SECRET_TOOL_MAX_BYTES:
+            KC_DEGRADED = f"token payload exceeds secret-tool {SECRET_TOOL_MAX_BYTES}-byte limit"
+            return False
+        label = f"Password for '{KEYCHAIN_ACCOUNT}' on '{KEYCHAIN_SERVICE}'"
+        rc, _o, err = _st_run(["store", "--label", label, "--",
+                               "service", KEYCHAIN_SERVICE,
+                               "username", KEYCHAIN_ACCOUNT],
+                              stdin=payload)
     else:
         # `security -i` splits its stdin line on whitespace with its own quoting
         # rules, so only plain names are passed (the blob is base64)
@@ -558,7 +633,8 @@ def kc_write(nested):
         rc, _o, err = _kc_run(["-i"], stdin="add-generic-password -U -s %s -a %s -w %s\n"
                               % (KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, blob))
     if rc != 0:
-        KC_DEGRADED = err.strip() or f"security exited {rc}"
+        tool = "secret-tool" if IS_LINUX else "security"
+        KC_DEGRADED = err.strip() or f"{tool} exited {rc}"
         return False
     # `security -i` reports a failed subcommand only as text, not via exit code
     d = kc_decode(kc_read_raw())
@@ -574,6 +650,17 @@ def kc_delete():
     global KC_DEGRADED
     if IS_WIN:
         rc, err = _wincred_delete()
+    elif IS_LINUX:
+        rc, _o, err = _st_run(["clear", "--", "service", KEYCHAIN_SERVICE,
+                               "username", KEYCHAIN_ACCOUNT])
+        if rc != 0:
+            # secret-tool clear exits 1 with empty stderr when absent (note:
+            # it also returns rc=1 with empty stderr if the keyring is locked)
+            if rc == 1 and not err.strip():
+                return True
+            KC_DEGRADED = err.strip() or f"secret-tool exited {rc}"
+            return False
+        return True
     else:
         rc, _o, err = _kc_run(["delete-generic-password",
                                "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT])
@@ -918,9 +1005,9 @@ def read_cred(path):
 
 def live_cred():
     """The credential agy actually uses: (loc, nested token|None, style).
-    loc is a file path, or KEYCHAIN_LOC on macOS GUI desktops — agy prefers the
-    keychain there and only then falls back to its own file, then the legacy
-    gemini-cli one."""
+    loc is a file path, or KEYCHAIN_LOC when the OS credential store is active —
+    agy prefers the credential store there and only then falls back to its own
+    file, then the legacy gemini-cli one."""
     if use_keychain():
         nested, style = kc_read_cred()
         if nested:
@@ -939,10 +1026,12 @@ class CredentialStoreError(Exception):
 
 
 def write_live(nested, loc, style, action="switched"):
-    """Write the live credential where agy reads it. On macOS that is the
-    keychain; an existing token file is kept in sync as a mirror (an agy started
-    over SSH reads only the file), while the legacy gemini-cli file is never
-    written. A refused keychain degrades to the token file with a warning."""
+    """Write the live credential where agy reads it. When the OS credential
+    store is active (macOS keychain, Linux Secret Service, Windows Credential
+    Manager) write there; an existing token file is kept in sync as a mirror
+    (an agy started over SSH reads only the file), while the legacy gemini-cli
+    file is never written. A refused store degrades to the token file with a
+    warning (except on Windows, where Credential Manager is mandatory)."""
     if loc == KEYCHAIN_LOC:
         if kc_write(nested):
             if os.path.isfile(LIVE):
@@ -956,6 +1045,7 @@ def write_live(nested, loc, style, action="switched"):
                 f"could not write the login to the Windows Credential Manager ({KC_DEGRADED}) — "
                 f"{suffix}")
         kc_warn()
+        os.makedirs(os.path.dirname(LIVE), exist_ok=True)
         write_json_atomic(LIVE, nested)
         return
     write_json_atomic(loc, nested if style == "nested" else nested_to_flat(nested))
@@ -1079,7 +1169,7 @@ def adopt_live_if_orphan():
     Refresh BEFORE naming: agy rotates access/refresh tokens but leaves
     id_token stale, so a cached id_token can name a PREVIOUS account. Only the
     refresh response's fresh id_token identifies the real account."""
-    if list_profiles():
+    if any(n != "_last" for n in list_profiles()):
         return None
     _lp, live, _style = live_cred()
     if not live:
@@ -1793,8 +1883,11 @@ fi
 # credential already carries the same refresh token (same account, possibly
 # fresher). On macOS with a GUI the credential lives in the login keychain
 # (item: service gemini / account antigravity, go-keyring-base64 envelope);
-# agy itself switches to the plain token file in SSH sessions, so the shim
-# mirrors that split. Keychain writes go over stdin (`security -i`) so the
+# on Linux with a local D-Bus desktop session and secret-tool it lives in
+# Secret Service (service gemini / username antigravity, raw JSON). agy itself
+# switches to the plain token file in SSH/WSL/container/Termux sessions or when
+# AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set, so the shim mirrors that split.
+# Keyring writes go over stdin (`security -i` / `secret-tool store`) so the
 # token never appears on a command line.
 # AGY_SWITCH_NO_REASSERT: `agy-switch login` sets this while the browser flow
 # runs — it deliberately removed the live credential to force a fresh login,
@@ -1809,12 +1902,24 @@ if [ -f "$CUR" ] && [ -z "$AGY_SWITCH_NO_REASSERT" ]; then
       SRC="$HOME/.local/share/agy-switch/profiles/$P.json"
       if [ -f "$SRC" ]; then
         RT_S=$(grep -o '"refresh_token"[: ]*"[^"]*"' "$SRC" 2>/dev/null | head -1)
-        KC=0
-        if [ "$(uname -s)" = "Darwin" ] && [ -z "$SSH_CONNECTION" ] && [ -z "$SSH_TTY" ] \
-           && [ -z "$SSH_CLIENT" ] && command -v security >/dev/null 2>&1; then
-          KC=1
-        fi
-        if [ "$KC" = "1" ]; then
+        KC=""
+        case "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" in
+          ""|0|false|FALSE|False)
+            if [ -z "$SSH_CONNECTION" ] && [ -z "$SSH_TTY" ] && [ -z "$SSH_CLIENT" ]; then
+              case "$(uname -s)" in
+                Darwin)
+                  command -v security >/dev/null 2>&1 && KC=darwin ;;
+                Linux)
+                  if [ -z "$WSL_DISTRO_NAME" ] && [ -z "$WSL_INTEROP" ] && [ -z "$TERMUX_VERSION" ] \
+                     && [ ! -e "/.dockerenv" ] && [ ! -e "/run/.containerenv" ] \
+                     && { [ -n "$DBUS_SESSION_BUS_ADDRESS" ] || { [ -n "$XDG_RUNTIME_DIR" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; }; } \
+                     && command -v secret-tool >/dev/null 2>&1; then
+                    KC=linux
+                  fi ;;
+              esac
+            fi ;;
+        esac
+        if [ "$KC" = "darwin" ]; then
           RAW=$(security find-generic-password -s gemini -a antigravity -w 2>/dev/null)
           case "$RAW" in
             go-keyring-base64:*)
@@ -1832,9 +1937,28 @@ if [ -f "$CUR" ] && [ -z "$AGY_SWITCH_NO_REASSERT" ]; then
               [ -f "$TOK" ] && cp "$SRC" "$TOK.tmp.$$" 2>/dev/null && chmod 600 "$TOK.tmp.$$" && mv -f "$TOK.tmp.$$" "$TOK"
             fi
           fi
+        elif [ "$KC" = "linux" ]; then
+          RAW=$(secret-tool lookup -- service gemini username antigravity </dev/null 2>/dev/null)
+          case "$RAW" in
+            go-keyring-base64:*)
+              B=${RAW#go-keyring-base64:}
+              LJSON=$(printf '%s' "$B" | base64 -d 2>/dev/null) ;;
+            *) LJSON=$RAW ;;
+          esac
+          RT_L=$(printf '%s' "$LJSON" | grep -o '"refresh_token"[: ]*"[^"]*"' | head -1)
+          if [ -n "$RT_S" ] && [ "$RT_S" != "$RT_L" ]; then
+            SZ=$(wc -c < "$SRC" 2>/dev/null)
+            if [ -n "$SZ" ] && [ "$SZ" -lt 8192 ] 2>/dev/null; then
+              if secret-tool store --label="Password for 'antigravity' on 'gemini'" -- service gemini username antigravity < "$SRC" >/dev/null 2>&1; then
+                # keep an existing token file in sync for agy sessions over SSH
+                [ -f "$TOK" ] && cp "$SRC" "$TOK.tmp.$$" 2>/dev/null && chmod 600 "$TOK.tmp.$$" && mv -f "$TOK.tmp.$$" "$TOK"
+              fi
+            fi
+          fi
         else
           RT_L=$(grep -o '"refresh_token"[: ]*"[^"]*"' "$TOK" 2>/dev/null | head -1)
           if [ -n "$RT_S" ] && [ "$RT_S" != "$RT_L" ]; then
+            mkdir -p "$(dirname "$TOK")" 2>/dev/null
             cp "$SRC" "$TOK.tmp.$$" 2>/dev/null && chmod 600 "$TOK.tmp.$$" && mv -f "$TOK.tmp.$$" "$TOK"
           fi
         fi
@@ -3721,7 +3845,9 @@ USAGE = """agy-switch — multi-account manager for Antigravity CLI (agy).
 
 agy keeps one OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token
 (on macOS with a GUI: in the login keychain, service "gemini" / account
-"antigravity"; on Windows: in the Credential Manager as "gemini:antigravity").
+"antigravity"; on Linux desktops: in Secret Service, service "gemini" /
+username "antigravity"; on Windows: in the Credential Manager as
+"gemini:antigravity").
 A "profile" is a snapshot of that credential.
 Switching = writing a snapshot back.
 
