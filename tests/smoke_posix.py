@@ -156,10 +156,13 @@ check("bucket_cell shows 100% without countdown when full", "100%" in _cell_full
 # 4. Linux Secret Service detection + CRUD (mocked)
 _orig_win, _orig_linux = _m.IS_WIN, _m.IS_LINUX
 _orig_ssh, _orig_dbus = _m.ssh_detected, _m._linux_has_dbus
+_orig_bypass = _m._linux_keyring_bypassed
 _orig_which, _orig_st_run = _m.which_cmd, _m._st_run
+_orig_live = _m.LIVE
 try:
     _m.IS_WIN, _m.IS_LINUX = False, True
     _m.ssh_detected = lambda: False
+    _m._linux_keyring_bypassed = lambda: False
     _m._linux_has_dbus = lambda: True
     _m.which_cmd = lambda cmd: "/usr/bin/secret-tool" if cmd == "secret-tool" else None
     _m._USE_KC = None
@@ -179,6 +182,32 @@ try:
     _m.which_cmd = lambda cmd: None
     _m._USE_KC = None
     check("linux use_keychain disabled without secret-tool", _m.use_keychain() is False)
+
+    # Bypass conditions: WSL, Termux, AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+    _m.which_cmd = lambda cmd: "/usr/bin/secret-tool" if cmd == "secret-tool" else None
+    _m._linux_keyring_bypassed = _orig_bypass
+    _bypass_keys = ("WSL_DISTRO_NAME", "WSL_INTEROP", "TERMUX_VERSION", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+    _saved_bypass = {k: os.environ.get(k) for k in _bypass_keys}
+    try:
+        for k in _bypass_keys:
+            os.environ.pop(k, None)
+        if not (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")):
+            _m._USE_KC = None
+            check("linux use_keychain enabled when no bypass env set", _m.use_keychain() is True)
+        for k, val in (("WSL_DISTRO_NAME", "Ubuntu"), ("WSL_INTEROP", "/run/WSL/1"),
+                       ("TERMUX_VERSION", "0.118"), ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")):
+            os.environ[k] = val
+            _m._USE_KC = None
+            check(f"linux use_keychain disabled when {k} set", _m.use_keychain() is False)
+            os.environ.pop(k, None)
+        os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "0"
+        check("_force_file_storage false for '0'", _m._force_file_storage() is False)
+    finally:
+        for k, v in _saved_bypass.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     # _linux_has_dbus checks DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR/bus
     _m._linux_has_dbus = _orig_dbus
@@ -201,9 +230,15 @@ try:
             else:
                 os.environ[k] = v
 
-    # kc_read_raw / kc_read_cred / kc_write / kc_delete
+    # kc_read_raw / kc_read_cred / kc_write / kc_delete + arg & raw JSON assertions
     _store = {}
+    _st_calls = []
+    _expected_lookup = ["lookup", "--", "service", "gemini", "username", "antigravity"]
+    _expected_store = ["store", "--label", "Password for 'antigravity' on 'gemini'",
+                       "--", "service", "gemini", "username", "antigravity"]
+    _expected_clear = ["clear", "--", "service", "gemini", "username", "antigravity"]
     def _fake_st(args, stdin=None):
+        _st_calls.append((list(args), stdin))
         cmd = args[0]
         if cmd == "lookup":
             if "k" in _store:
@@ -221,25 +256,123 @@ try:
     _m._st_run = _fake_st
     _m.KC_DEGRADED = ""
     check("linux kc_read_raw absent is clean", _m.kc_read_raw() is None and _m.KC_DEGRADED == "")
+    check("linux lookup args use -- and service/username", _st_calls[-1][0] == _expected_lookup)
     check("linux kc_delete absent returns True", _m.kc_delete() is True and _m.KC_DEGRADED == "")
+    check("linux clear args use -- and service/username", _st_calls[-1][0] == _expected_clear)
     _tok = {"token": {"refresh_token": "rt-linux-1", "access_token": "at-1"}, "id_token_email": "u@ex.com"}
     check("linux kc_write round-trips", _m.kc_write(_tok) is True and _m.KC_DEGRADED == "")
+    _store_call = [c for c in _st_calls if c[0][0] == "store"][-1]
+    check("linux store args use --label and --", _store_call[0] == _expected_store)
+    check("linux store writes raw JSON (no go-keyring-base64 prefix)",
+          not _store_call[1].startswith("go-keyring-base64:")
+          and json.loads(_store_call[1])["token"]["refresh_token"] == "rt-linux-1")
     _got, _style = _m.kc_read_cred()
     check("linux kc_read_cred returns written token", _style == "keychain" and _got["token"]["refresh_token"] == "rt-linux-1")
     check("linux kc_delete removes item", _m.kc_delete() is True and _m.kc_read_raw() is None)
 
-    # Error degradation when stderr is non-empty
+    # Reject >= 8192-byte payloads before calling secret-tool store
+    _st_calls.clear()
+    _m.KC_DEGRADED = ""
+    _big_tok = {"token": {"refresh_token": "rt-big", "access_token": "a" * 9000}}
+    check("linux kc_write rejects >= 8192 byte payload",
+          _m.kc_write(_big_tok) is False
+          and "8192" in _m.KC_DEGRADED
+          and not any(c[0][0] == "store" for c in _st_calls))
+
+    # Error degradation when stderr is non-empty or rc != 1 on clear
     _m._st_run = lambda args, stdin=None: (1, "", "Cannot autolaunch D-Bus")
     _m.KC_DEGRADED = ""
     check("linux kc_read_raw error sets KC_DEGRADED", _m.kc_read_raw() is None and "D-Bus" in _m.KC_DEGRADED)
     _m.KC_DEGRADED = ""
     check("linux kc_delete error returns False", _m.kc_delete() is False and "D-Bus" in _m.KC_DEGRADED)
+    _m._st_run = lambda args, stdin=None: (2, "", "")
+    _m.KC_DEGRADED = ""
+    check("linux kc_delete non-1 rc with empty stderr returns False",
+          _m.kc_delete() is False and "exited 2" in _m.KC_DEGRADED)
+
+    # kc_write failure degrades cleanly in write_live and creates missing LIVE parent dir
+    _m._st_run = lambda args, stdin=None: (1, "", "Cannot autolaunch D-Bus")
+    _m.KC_DEGRADED = ""
+    _deg_dir = os.path.join(tempfile.mkdtemp(), "nested", "antigravity-cli")
+    _m.LIVE = os.path.join(_deg_dir, "antigravity-oauth-token")
+    _m.write_live(_tok, _m.KEYCHAIN_LOC, "keychain")
+    check("linux write_live degrades to LIVE and creates missing parent dir",
+          os.path.isfile(_m.LIVE)
+          and json.load(open(_m.LIVE))["token"]["refresh_token"] == "rt-linux-1"
+          and "D-Bus" in _m.KC_DEGRADED)
 finally:
     _m.IS_WIN, _m.IS_LINUX = _orig_win, _orig_linux
     _m.ssh_detected, _m._linux_has_dbus = _orig_ssh, _orig_dbus
+    _m._linux_keyring_bypassed = _orig_bypass
     _m.which_cmd, _m._st_run = _orig_which, _orig_st_run
+    _m.LIVE = _orig_live
     _m._USE_KC = None
     _m.KC_DEGRADED = ""
+
+# 4b. SHIM_TEMPLATE Linux Secret Service re-assertion (runs on Linux hosts outside containers)
+if sys.platform.startswith("linux") and not (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")):
+    _sh_home = tempfile.mkdtemp()
+    _sh_bin = os.path.join(_sh_home, "bin")
+    os.makedirs(_sh_bin, exist_ok=True)
+    os.makedirs(f"{_sh_home}/.local/share/agy-switch/profiles", exist_ok=True)
+    _sh_prof = {"token": {"access_token": "at-shim", "refresh_token": "rt-shim-1"}, "id_token_email": "s@ex.com"}
+    json.dump(_sh_prof, open(f"{_sh_home}/.local/share/agy-switch/profiles/s1.json", "w"))
+    open(f"{_sh_home}/.local/share/agy-switch/current", "w").write("s1")
+    _sh_real = os.path.join(_sh_bin, "agy-real")
+    open(_sh_real, "w").write("#!/bin/sh\nexit 0\n")
+    os.chmod(_sh_real, 0o755)
+    _st_log = os.path.join(_sh_home, "st.log")
+    _st_val = os.path.join(_sh_home, "st.val")
+    _fake_st_bin = os.path.join(_sh_bin, "secret-tool")
+    open(_fake_st_bin, "w").write(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> {_st_log}\n"
+        "if [ \"$1\" = \"lookup\" ]; then\n"
+        f"  [ -f {_st_val} ] && cat {_st_val} && exit 0\n"
+        "  exit 1\n"
+        "elif [ \"$1\" = \"store\" ]; then\n"
+        f"  cat > {_st_val}\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n"
+    )
+    os.chmod(_fake_st_bin, 0o755)
+    _shim_path = os.path.join(_sh_bin, "agy")
+    open(_shim_path, "w").write(
+        _m.SHIM_TEMPLATE
+        .replace("@MARKER@", _m.SHIM_MARKER)
+        .replace("@REAL@", _sh_real)
+        .replace("@PROXY@", "")
+        .replace("@NAME@", "")
+        .replace("@EXPIRES@", "0")
+        .replace("@CHECK@", "0")
+        .replace("@SOCKS@", "0")
+        .replace("@AGYSW@", SCRIPT)
+    )
+    os.chmod(_shim_path, 0o755)
+    _sh_env = {"HOME": _sh_home, "PATH": f"{_sh_bin}:/usr/bin:/bin",
+               "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/fake"}
+    _sh_tok = f"{_sh_home}/.gemini/antigravity-cli/antigravity-oauth-token"
+    subprocess.run([_shim_path], env=_sh_env, check=True, timeout=15)
+    _st_stored = open(_st_val).read() if os.path.isfile(_st_val) else ""
+    check("shim linux stores raw JSON in Secret Service without creating $TOK",
+          not os.path.exists(_sh_tok)
+          and not _st_stored.startswith("go-keyring-base64:")
+          and json.loads(_st_stored)["token"]["refresh_token"] == "rt-shim-1")
+    # If $TOK already exists with a stale token, shim mirrors to $TOK on re-assert
+    os.makedirs(os.path.dirname(_sh_tok), exist_ok=True)
+    json.dump({"token": {"refresh_token": "rt-old"}}, open(_sh_tok, "w"))
+    os.remove(_st_val)
+    subprocess.run([_shim_path], env=_sh_env, check=True, timeout=15)
+    check("shim linux mirrors existing $TOK when re-asserting keyring",
+          json.load(open(_sh_tok))["token"]["refresh_token"] == "rt-shim-1")
+    # WSL bypasses Secret Service and writes $TOK directly
+    os.remove(_st_val)
+    os.remove(_sh_tok)
+    subprocess.run([_shim_path], env=dict(_sh_env, WSL_DISTRO_NAME="Ubuntu"), check=True, timeout=15)
+    check("shim linux bypasses Secret Service in WSL and writes $TOK",
+          not os.path.exists(_st_val)
+          and json.load(open(_sh_tok))["token"]["refresh_token"] == "rt-shim-1")
 
 # 5. adopt_live_if_orphan ignores leftover _last.json
 _adopt_home = tempfile.mkdtemp()

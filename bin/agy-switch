@@ -363,6 +363,24 @@ def ssh_detected():
     return any(os.environ.get(v) for v in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"))
 
 
+def _force_file_storage():
+    """True when AGY_CLI_FORCE_FILE_TOKEN_STORAGE forces file-based storage."""
+    v = (os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") or "").strip().lower()
+    return v not in ("", "0", "false")
+
+
+def _linux_keyring_bypassed():
+    """True in Linux environments where agy skips Secret Service (WSL,
+    containers, Termux)."""
+    return bool(
+        os.environ.get("WSL_DISTRO_NAME")
+        or os.environ.get("WSL_INTEROP")
+        or os.environ.get("TERMUX_VERSION")
+        or os.path.exists("/.dockerenv")
+        or os.path.exists("/run/.containerenv")
+    )
+
+
 def _linux_has_dbus():
     """True when a D-Bus session bus is reachable for Secret Service."""
     if os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
@@ -373,22 +391,26 @@ def _linux_has_dbus():
 
 _USE_KC = None
 KC_DEGRADED = ""  # last keychain error, reported once by kc_warn()
+SECRET_TOOL_MAX_BYTES = 8192  # secret-tool store truncates stdin at 8192 bytes
 
 
 def use_keychain():
     """True when agy here stores its token in the OS credential store: the
     macOS login keychain (darwin, a local GUI session, `security` present),
     the Linux Secret Service keyring (linux, local D-Bus session, `secret-tool`
-    present), or the Windows Credential Manager (any local session)."""
+    present, not WSL/container/Termux), or the Windows Credential Manager
+    (any local session)."""
     global _USE_KC
     if _USE_KC is None:
-        if IS_WIN:
-            _USE_KC = not ssh_detected() and _wincred() is not None
+        if _force_file_storage() or ssh_detected():
+            _USE_KC = False
+        elif IS_WIN:
+            _USE_KC = _wincred() is not None
         elif IS_LINUX:
-            _USE_KC = (not ssh_detected() and _linux_has_dbus()
+            _USE_KC = (not _linux_keyring_bypassed() and _linux_has_dbus()
                        and which_cmd("secret-tool") is not None)
         else:
-            _USE_KC = (sys.platform == "darwin" and not ssh_detected()
+            _USE_KC = (sys.platform == "darwin"
                        and which_cmd("security") is not None)
     return _USE_KC
 
@@ -521,8 +543,9 @@ def _st_run(args, stdin=None):
     """Run libsecret's `secret-tool`. Returns (rc, stdout, stderr); failures
     degrade to file storage instead of crashing."""
     try:
+        kw = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
         r = subprocess.run(["secret-tool"] + args, capture_output=True, text=True,
-                           timeout=15, input=stdin)
+                           encoding="utf-8", errors="replace", timeout=15, **kw)
         return r.returncode, r.stdout, r.stderr
     except Exception as e:
         return 1, "", str(e)
@@ -534,7 +557,7 @@ def kc_read_raw():
     if IS_WIN:
         rc, out, err = _wincred_read()
     elif IS_LINUX:
-        rc, out, err = _st_run(["lookup", "service", KEYCHAIN_SERVICE,
+        rc, out, err = _st_run(["lookup", "--", "service", KEYCHAIN_SERVICE,
                                 "username", KEYCHAIN_ACCOUNT])
         if rc != 0:
             # secret-tool lookup exits 1 with empty stderr when absent
@@ -591,11 +614,15 @@ def kc_write(nested):
     if IS_WIN:
         rc, err = _wincred_write(_wincred_blob(base))
     elif IS_LINUX:
+        payload = json.dumps(base)
+        if len(payload.encode("utf-8")) >= SECRET_TOOL_MAX_BYTES:
+            KC_DEGRADED = f"token payload exceeds secret-tool {SECRET_TOOL_MAX_BYTES}-byte limit"
+            return False
         label = f"Password for '{KEYCHAIN_ACCOUNT}' on '{KEYCHAIN_SERVICE}'"
-        rc, _o, err = _st_run(["store", "--label", label,
+        rc, _o, err = _st_run(["store", "--label", label, "--",
                                "service", KEYCHAIN_SERVICE,
                                "username", KEYCHAIN_ACCOUNT],
-                              stdin=json.dumps(base))
+                              stdin=payload)
     else:
         # `security -i` splits its stdin line on whitespace with its own quoting
         # rules, so only plain names are passed (the blob is base64)
@@ -624,11 +651,12 @@ def kc_delete():
     if IS_WIN:
         rc, err = _wincred_delete()
     elif IS_LINUX:
-        rc, _o, err = _st_run(["clear", "service", KEYCHAIN_SERVICE,
+        rc, _o, err = _st_run(["clear", "--", "service", KEYCHAIN_SERVICE,
                                "username", KEYCHAIN_ACCOUNT])
         if rc != 0:
-            # secret-tool clear exits 1 with empty stderr when absent
-            if not err.strip():
+            # secret-tool clear exits 1 with empty stderr when absent (note:
+            # it also returns rc=1 with empty stderr if the keyring is locked)
+            if rc == 1 and not err.strip():
                 return True
             KC_DEGRADED = err.strip() or f"secret-tool exited {rc}"
             return False
@@ -1017,6 +1045,7 @@ def write_live(nested, loc, style, action="switched"):
                 f"could not write the login to the Windows Credential Manager ({KC_DEGRADED}) — "
                 f"{suffix}")
         kc_warn()
+        os.makedirs(os.path.dirname(LIVE), exist_ok=True)
         write_json_atomic(LIVE, nested)
         return
     write_json_atomic(loc, nested if style == "nested" else nested_to_flat(nested))
@@ -1854,8 +1883,11 @@ fi
 # credential already carries the same refresh token (same account, possibly
 # fresher). On macOS with a GUI the credential lives in the login keychain
 # (item: service gemini / account antigravity, go-keyring-base64 envelope);
-# agy itself switches to the plain token file in SSH sessions, so the shim
-# mirrors that split. Keychain writes go over stdin (`security -i`) so the
+# on Linux with a local D-Bus desktop session and secret-tool it lives in
+# Secret Service (service gemini / username antigravity, raw JSON). agy itself
+# switches to the plain token file in SSH/WSL/container/Termux sessions or when
+# AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set, so the shim mirrors that split.
+# Keyring writes go over stdin (`security -i` / `secret-tool store`) so the
 # token never appears on a command line.
 # AGY_SWITCH_NO_REASSERT: `agy-switch login` sets this while the browser flow
 # runs — it deliberately removed the live credential to force a fresh login,
@@ -1870,12 +1902,24 @@ if [ -f "$CUR" ] && [ -z "$AGY_SWITCH_NO_REASSERT" ]; then
       SRC="$HOME/.local/share/agy-switch/profiles/$P.json"
       if [ -f "$SRC" ]; then
         RT_S=$(grep -o '"refresh_token"[: ]*"[^"]*"' "$SRC" 2>/dev/null | head -1)
-        KC=0
-        if [ "$(uname -s)" = "Darwin" ] && [ -z "$SSH_CONNECTION" ] && [ -z "$SSH_TTY" ] \
-           && [ -z "$SSH_CLIENT" ] && command -v security >/dev/null 2>&1; then
-          KC=1
-        fi
-        if [ "$KC" = "1" ]; then
+        KC=""
+        case "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" in
+          ""|0|false|FALSE|False)
+            if [ -z "$SSH_CONNECTION" ] && [ -z "$SSH_TTY" ] && [ -z "$SSH_CLIENT" ]; then
+              case "$(uname -s)" in
+                Darwin)
+                  command -v security >/dev/null 2>&1 && KC=darwin ;;
+                Linux)
+                  if [ -z "$WSL_DISTRO_NAME" ] && [ -z "$WSL_INTEROP" ] && [ -z "$TERMUX_VERSION" ] \
+                     && [ ! -e "/.dockerenv" ] && [ ! -e "/run/.containerenv" ] \
+                     && { [ -n "$DBUS_SESSION_BUS_ADDRESS" ] || { [ -n "$XDG_RUNTIME_DIR" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; }; } \
+                     && command -v secret-tool >/dev/null 2>&1; then
+                    KC=linux
+                  fi ;;
+              esac
+            fi ;;
+        esac
+        if [ "$KC" = "darwin" ]; then
           RAW=$(security find-generic-password -s gemini -a antigravity -w 2>/dev/null)
           case "$RAW" in
             go-keyring-base64:*)
@@ -1893,9 +1937,28 @@ if [ -f "$CUR" ] && [ -z "$AGY_SWITCH_NO_REASSERT" ]; then
               [ -f "$TOK" ] && cp "$SRC" "$TOK.tmp.$$" 2>/dev/null && chmod 600 "$TOK.tmp.$$" && mv -f "$TOK.tmp.$$" "$TOK"
             fi
           fi
+        elif [ "$KC" = "linux" ]; then
+          RAW=$(secret-tool lookup -- service gemini username antigravity </dev/null 2>/dev/null)
+          case "$RAW" in
+            go-keyring-base64:*)
+              B=${RAW#go-keyring-base64:}
+              LJSON=$(printf '%s' "$B" | base64 -d 2>/dev/null) ;;
+            *) LJSON=$RAW ;;
+          esac
+          RT_L=$(printf '%s' "$LJSON" | grep -o '"refresh_token"[: ]*"[^"]*"' | head -1)
+          if [ -n "$RT_S" ] && [ "$RT_S" != "$RT_L" ]; then
+            SZ=$(wc -c < "$SRC" 2>/dev/null)
+            if [ -n "$SZ" ] && [ "$SZ" -lt 8192 ] 2>/dev/null; then
+              if secret-tool store --label="Password for 'antigravity' on 'gemini'" -- service gemini username antigravity < "$SRC" >/dev/null 2>&1; then
+                # keep an existing token file in sync for agy sessions over SSH
+                [ -f "$TOK" ] && cp "$SRC" "$TOK.tmp.$$" 2>/dev/null && chmod 600 "$TOK.tmp.$$" && mv -f "$TOK.tmp.$$" "$TOK"
+              fi
+            fi
+          fi
         else
           RT_L=$(grep -o '"refresh_token"[: ]*"[^"]*"' "$TOK" 2>/dev/null | head -1)
           if [ -n "$RT_S" ] && [ "$RT_S" != "$RT_L" ]; then
+            mkdir -p "$(dirname "$TOK")" 2>/dev/null
             cp "$SRC" "$TOK.tmp.$$" 2>/dev/null && chmod 600 "$TOK.tmp.$$" && mv -f "$TOK.tmp.$$" "$TOK"
           fi
         fi
