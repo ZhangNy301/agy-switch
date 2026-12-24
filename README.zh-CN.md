@@ -82,7 +82,7 @@ asw                  # 选账号 → Enter → 直接进入 agy
 
 ## 工作原理
 
-- **配置（profile）**就是 agy OAuth 凭证的快照，切换即把快照写回。token 从不出现在命令行或输出里。agy 用到的所有凭证位置都支持：macOS 图形桌面下的系统钥匙串（go-keyring 条目，service `gemini` / account `antigravity`）、Linux 图形桌面下的 Secret Service 钥匙环（经 `secret-tool`，service `gemini` / username `antigravity`）、`~/.gemini/antigravity-cli/antigravity-oauth-token`（无桌面 / SSH / WSL / 容器 Linux，以及 SSH 会话下的 macOS）、旧版 gemini-cli 风格的 `~/.gemini/oauth_creds.json`。在 agy 已登录的机器上首次运行会自动把当前登录收养为第一个账号。
+- **配置（profile）**就是 agy OAuth 凭证的快照，切换即把快照写回。token 从不出现在命令行或输出里。agy 1.6+ 把凭证放在两个槽位之一，并由会话标记决定只读其中一个。旧槽：系统凭证库 service `gemini` / account `antigravity`（macOS 登录钥匙串、Linux 经 `secret-tool` 的 Secret Service、Windows 凭据管理器 `gemini:antigravity`）以及 `~/.gemini/antigravity-cli/antigravity-oauth-token`。统一槽：存在 `~/.gemini/antigravity-unified-session` 时（agy 不走钥匙环时则是 `~/.gemini/antigravity-cli/antigravity-oauth-token-unified-session`），同一套存储改为 account `antigravity-unified`、文件 `antigravity-oauth-token-unified`。槽内优先读系统凭证库，失败再回退到该槽的文件（无桌面 / SSH / WSL / 容器）。1.6 之前的版本还会回退到旧版 `~/.gemini/oauth_creds.json`。`login` 在启动 agy 之前会暂存并清空每一个槽，若新登录没有完成则原样恢复。在 agy 已登录的机器上首次运行会自动把当前登录收养为第一个账号。
 - 数据存放在 `~/.local/share/agy-switch/`（账号快照、额度缓存、代理配置）。
 - 启用代理后，agy-switch 会在 `~/.local/bin/agy` 安装一个小 shim：先注入代理环境变量，再 exec 真正的 `agy`。如果你自己在 shell 里 export 了 `http_proxy`/`https_proxy`，你的设置优先。
 - **SOCKS 代理经本地转换代理（bridge）转发。** agy 运行的所有命令（shell 命令、`gh`、`git`、`npm` 等）都会继承代理环境变量，而很多工具不认 `socks5h://`：`gh` 等用 Go ≤ 1.22 编译的程序会报 `error connecting to socks5h`，npm 和 Node 根本不支持 SOCKS。因此当前代理是 SOCKS 时，shim 改为导出 `http://agy-switch:<token>@127.0.0.1:<端口>`：一个按需启动的小 HTTP 代理，把每个请求经你的 SOCKS 代理转发出去，域名交给远端解析（与 `socks5h` 相同）。它只监听本机，需要每台机器随机生成的 token（共用主机上的其他用户无法蹭用你的代理），重启后端口不变，修改代理配置无需重启 agy，空闲且没有 agy 在运行时自动退出。SOCKS 账号密码不会出现在子进程的环境变量里。用 `agy-switch bridge status` / `stop` 查看或停止，日志在 `~/.local/share/agy-switch/bridge.log`。
@@ -90,7 +90,7 @@ asw                  # 选账号 → Enter → 直接进入 agy
 
 ### Windows
 
-- agy 在 Windows 上把登录凭证存在 **Windows 凭据管理器**（通用凭据 `gemini:antigravity`）；agy-switch 会直接读写该条目。与 agy 自身一致，写入时会保存 `id_token_email` 而非完整的 `id_token`，确保不超过凭据管理器 2560 字节的上限。
+- agy 在 Windows 上把登录凭证存在 **Windows 凭据管理器**（通用凭据 `gemini:antigravity`；agy 1.6+ 在统一会话标记存在时为 `gemini:antigravity-unified`）；agy-switch 会直接读写该条目。与 agy 自身一致，写入时会保存 `id_token_email` 而非完整的 `id_token`，确保不超过凭据管理器 2560 字节的上限。
 - 数据存放在 `%USERPROFILE%\.local\share\agy-switch\`。
 - 代理 shim：`agy.exe` 会被重命名为 `agy.real.exe`，并由一个小型 `agy.exe` 启动器取而代之（构建方式类似 pip 的命令行入口）。它完成与 Linux/macOS bash shim 相同的事（代理环境变量、有效期、网络检查、账号重申、SOCKS bridge）；因为它是真正的 `.exe`，任何不经过 shell 直接启动 `agy` 的工具（Node、Python、编辑器等）都能继续正常工作。若环境中没有 pip，则会回退为 `agy.cmd`（仅 shell 和支持 `.cmd` 的工具可直接启动）。当 `agy` 更新覆盖了 shim 后，下次运行 `agy-switch` 会自动将其重新移回 shim 后面。
 - shim 和 `agy-switch` 启动器在安装有 `py` 启动器时会优先通过 `py` 调用 Python，因此升级 Python 版本后仍可继续使用。

@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 # agy-switch — multi-account manager for Antigravity CLI (agy).
 #
-# agy keeps one OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token;
-# on macOS with a GUI it instead lives in the login keychain (via go-keyring:
-# service "gemini", account "antigravity", value = base64-wrapped token JSON);
-# on Linux desktops it lives in the Secret Service keyring (service "gemini",
-# username "antigravity", value = raw token JSON);
-# on Windows it lives in the Credential Manager (generic credential
-# "gemini:antigravity", value = token JSON).
-# A "profile" is a snapshot of that credential. Switching = writing one back.
+# agy keeps one OAuth token. agy 1.6+ has two slots and reads only the one
+# selected by a session marker (it does not merge them):
+#   legacy  — keyring service "gemini" / account "antigravity",
+#             file ~/.gemini/antigravity-cli/antigravity-oauth-token
+#   unified — keyring service "gemini" / account "antigravity-unified",
+#             file ~/.gemini/antigravity-cli/antigravity-oauth-token-unified
+#             (marker ~/.gemini/antigravity-unified-session, or
+#             ~/.gemini/antigravity-cli/antigravity-oauth-token-unified-session
+#             when agy is not using the keyring)
+# Inside a slot the OS store wins (macOS login keychain via go-keyring,
+# Linux Secret Service, Windows Credential Manager "gemini:<account>") and
+# the slot's file is the fallback. Pre-1.6 builds also fall back to
+# ~/.gemini/oauth_creds.json. A "profile" is a snapshot of that credential.
+# Switching = writing one back. `login` stashes every slot first so a stale
+# fallback cannot skip the browser flow.
 #
 # Usage:
 #   agy-switch              interactive picker (arrows + Enter)
@@ -131,7 +138,13 @@ if IS_WIN:
 
 AGY_BIN = os.environ.get("AGY_BIN", "agy")
 LIVE = os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token")
-# gemini-cli layout — agy falls back to it when its own file is absent
+# agy 1.6+ unified slot. Read only when the session marker below exists.
+LIVE_UNIFIED = os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token-unified")
+# Keyring mode (local GUI). File mode uses the marker next to the token file.
+UNIFIED_SESSION = os.path.expanduser("~/.gemini/antigravity-unified-session")
+UNIFIED_SESSION_FILE = os.path.expanduser(
+    "~/.gemini/antigravity-cli/antigravity-oauth-token-unified-session")
+# gemini-cli layout — pre-1.6 agy falls back to it when its own file is absent
 # (seen in the wild on macOS installs that predate the antigravity-cli dir)
 LEGACY_LIVE = os.path.expanduser("~/.gemini/oauth_creds.json")
 # OS credential store item agy uses, via go-keyring:
@@ -139,15 +152,19 @@ LEGACY_LIVE = os.path.expanduser("~/.gemini/oauth_creds.json")
 #   /usr/bin/security). The secret is the same nested token JSON as the file,
 #   wrapped in a "go-keyring-base64:<base64>" envelope.
 # - Linux desktops: Secret Service keyring (attributes service="gemini",
-#   username="antigravity", read/written via `secret-tool`). The blob is raw
-#   token JSON (no envelope).
-# - Windows: Credential Manager, generic credential "gemini:antigravity". The
+#   username="antigravity" or "antigravity-unified", via `secret-tool`).
+#   The blob is raw token JSON (no envelope).
+# - Windows: Credential Manager, generic credential "gemini:<account>". The
 #   blob is the raw token JSON (no envelope) and carries id_token_email in
 #   place of id_token — wincred caps a blob at 2560 bytes.
 # AGY_SWITCH_KEYRING_SERVICE points the tool at a different item (for tests).
+# Account names are agy's; callers that omit one still mean the legacy item.
 KEYCHAIN_SERVICE = os.environ.get("AGY_SWITCH_KEYRING_SERVICE") or "gemini"
-KEYCHAIN_ACCOUNT = "antigravity"
-KEYCHAIN_LOC = f"keychain://{KEYCHAIN_SERVICE}/{KEYCHAIN_ACCOUNT}"
+KEYCHAIN_ACCOUNT_LEGACY = "antigravity"
+KEYCHAIN_ACCOUNT_UNIFIED = "antigravity-unified"
+KEYCHAIN_ACCOUNTS = (KEYCHAIN_ACCOUNT_LEGACY, KEYCHAIN_ACCOUNT_UNIFIED)
+KEYCHAIN_ACCOUNT = KEYCHAIN_ACCOUNT_LEGACY
+KEYCHAIN_LOC = f"keychain://{KEYCHAIN_SERVICE}/{KEYCHAIN_ACCOUNT_LEGACY}"
 _GO_KEYRING_B64 = "go-keyring-base64:"
 OLD_STORE = os.path.expanduser("~/.local/share/agy-account")
 STORE = os.path.expanduser("~/.local/share/agy-switch")
@@ -415,6 +432,54 @@ def use_keychain():
     return _USE_KC
 
 
+def keyring_bypassed():
+    """True when this agy process will not consult the OS credential store."""
+    return _force_file_storage() or ssh_detected() or not use_keychain()
+
+
+def unified_session_active():
+    """True when agy 1.6+ reads the unified slot and ignores the legacy one.
+
+    The marker is a different file in keyring mode and in file-only mode.
+    Absent marker means the legacy slot. agy does not fall back across slots."""
+    if keyring_bypassed():
+        return os.path.isfile(UNIFIED_SESSION_FILE)
+    return os.path.isfile(UNIFIED_SESSION)
+
+
+def active_keychain_account():
+    if unified_session_active():
+        return KEYCHAIN_ACCOUNT_UNIFIED
+    return KEYCHAIN_ACCOUNT_LEGACY
+
+
+def active_token_file():
+    if unified_session_active():
+        return LIVE_UNIFIED
+    return LIVE
+
+
+def keychain_loc(account=None):
+    return f"keychain://{KEYCHAIN_SERVICE}/{account or KEYCHAIN_ACCOUNT_LEGACY}"
+
+
+def keychain_account_of(loc):
+    """Account name for a keychain:// loc this tool wrote, else None."""
+    prefix = "keychain://"
+    if not (isinstance(loc, str) and loc.startswith(prefix)):
+        return None
+    service, _, account = loc[len(prefix):].partition("/")
+    if service == KEYCHAIN_SERVICE and account in KEYCHAIN_ACCOUNTS:
+        return account
+    return None
+
+
+def slot_file_for_account(account):
+    if account == KEYCHAIN_ACCOUNT_UNIFIED:
+        return LIVE_UNIFIED
+    return LIVE
+
+
 def kc_store_name():
     if IS_WIN:
         return "Windows Credential Manager"
@@ -466,17 +531,17 @@ def _wincred():
     return _WINCRED or None
 
 
-def _wincred_target():
+def _wincred_target(account=None):
     # go-keyring's Windows backend names the credential "<service>:<user>"
-    return f"{KEYCHAIN_SERVICE}:{KEYCHAIN_ACCOUNT}"
+    return f"{KEYCHAIN_SERVICE}:{account or KEYCHAIN_ACCOUNT}"
 
 
-def _wincred_read():
+def _wincred_read(account=None):
     """(rc, secret, err) — same contract as _kc_run's find-generic-password."""
     import ctypes
     adv, CREDENTIALW = _wincred()
     p = ctypes.POINTER(CREDENTIALW)()
-    if not adv.CredReadW(_wincred_target(), CRED_TYPE_GENERIC, 0, ctypes.byref(p)):
+    if not adv.CredReadW(_wincred_target(account), CRED_TYPE_GENERIC, 0, ctypes.byref(p)):
         e = ctypes.get_last_error()
         return 1, "", ("could not be found" if e == ERROR_NOT_FOUND
                        else f"CredReadW failed (error {e})")
@@ -488,29 +553,30 @@ def _wincred_read():
     return 0, raw.decode("utf-8", "replace"), ""
 
 
-def _wincred_write(secret):
+def _wincred_write(secret, account=None):
     import ctypes
     adv, CREDENTIALW = _wincred()
     data = secret.encode("utf-8")
     if len(data) > WINCRED_MAX_BLOB:
         return 1, f"token is {len(data)} bytes, over the {WINCRED_MAX_BLOB}-byte limit"
+    account = account or KEYCHAIN_ACCOUNT
     buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
     cred = CREDENTIALW()
     cred.Type = CRED_TYPE_GENERIC
-    cred.TargetName = _wincred_target()
+    cred.TargetName = _wincred_target(account)
     cred.CredentialBlobSize = len(data)
     cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
     cred.Persist = CRED_PERSIST_LOCAL_MACHINE
-    cred.UserName = KEYCHAIN_ACCOUNT
+    cred.UserName = account
     if not adv.CredWriteW(ctypes.byref(cred), 0):
         return 1, f"CredWriteW failed (error {ctypes.get_last_error()})"
     return 0, ""
 
 
-def _wincred_delete():
+def _wincred_delete(account=None):
     import ctypes
     adv, _C = _wincred()
-    if adv.CredDeleteW(_wincred_target(), CRED_TYPE_GENERIC, 0):
+    if adv.CredDeleteW(_wincred_target(account), CRED_TYPE_GENERIC, 0):
         return 0, ""
     e = ctypes.get_last_error()
     return 1, ("could not be found" if e == ERROR_NOT_FOUND
@@ -551,14 +617,19 @@ def _st_run(args, stdin=None):
         return 1, "", str(e)
 
 
-def kc_read_raw():
-    """Secret string of agy's keychain item, or None when absent/unreadable."""
+def kc_read_raw(account=None):
+    """Secret string of one agy keychain item, or None when absent/unreadable.
+
+    `account` defaults to the legacy item. The live slot passes
+    active_keychain_account() explicitly so tests that omit it stay on
+    "antigravity"."""
     global KC_DEGRADED
+    account = account or KEYCHAIN_ACCOUNT
     if IS_WIN:
-        rc, out, err = _wincred_read()
+        rc, out, err = _wincred_read(account)
     elif IS_LINUX:
         rc, out, err = _st_run(["lookup", "--", "service", KEYCHAIN_SERVICE,
-                                "username", KEYCHAIN_ACCOUNT])
+                                "username", account])
         if rc != 0:
             # secret-tool lookup exits 1 with empty stderr when absent
             if err.strip() or rc not in (0, 1):
@@ -567,7 +638,7 @@ def kc_read_raw():
         return out.rstrip("\n")
     else:
         rc, out, err = _kc_run(["find-generic-password", "-s", KEYCHAIN_SERVICE,
-                                "-a", KEYCHAIN_ACCOUNT, "-w"])
+                                "-a", account, "-w"])
     if rc != 0:
         if "could not be found" not in err:
             KC_DEGRADED = err.strip() or f"security exited {rc}"
@@ -592,36 +663,37 @@ def kc_decode(raw):
         return None
 
 
-def kc_read_cred():
-    """(nested token|None, style) for the keychain item — read_cred's contract."""
-    d = kc_decode(kc_read_raw())
+def kc_read_cred(account=None):
+    """(nested token|None, style) for one keychain item — read_cred's contract."""
+    d = kc_decode(kc_read_raw(account))
     if isinstance(d, dict) and d.get("token", {}).get("refresh_token"):
         return d, "keychain"
     return None, None
 
 
-def kc_write(nested):
-    """Write the live keychain item. The blob can carry fields beyond the token
+def kc_write(nested, account=None):
+    """Write one keychain item. The blob can carry fields beyond the token
     (agy logs about saving the user tier there) — overlay ours onto the existing
     blob so they survive. The secret travels on stdin (`security -i`), never on
     a command line. Returns True only when the write reads back correctly."""
     global KC_DEGRADED
-    base = kc_decode(kc_read_raw()) or {}
+    account = account or KEYCHAIN_ACCOUNT
+    base = kc_decode(kc_read_raw(account)) or {}
     # identity fields belong to the previous account — never carry them over
     for k in ("id_token", "id_token_email"):
         base.pop(k, None)
     base.update(nested)
     if IS_WIN:
-        rc, err = _wincred_write(_wincred_blob(base))
+        rc, err = _wincred_write(_wincred_blob(base), account)
     elif IS_LINUX:
         payload = json.dumps(base)
         if len(payload.encode("utf-8")) >= SECRET_TOOL_MAX_BYTES:
             KC_DEGRADED = f"token payload exceeds secret-tool {SECRET_TOOL_MAX_BYTES}-byte limit"
             return False
-        label = f"Password for '{KEYCHAIN_ACCOUNT}' on '{KEYCHAIN_SERVICE}'"
+        label = f"Password for '{account}' on '{KEYCHAIN_SERVICE}'"
         rc, _o, err = _st_run(["store", "--label", label, "--",
                                "service", KEYCHAIN_SERVICE,
-                               "username", KEYCHAIN_ACCOUNT],
+                               "username", account],
                               stdin=payload)
     else:
         # `security -i` splits its stdin line on whitespace with its own quoting
@@ -629,15 +701,18 @@ def kc_write(nested):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", KEYCHAIN_SERVICE):
             KC_DEGRADED = f"unsupported keychain service name {KEYCHAIN_SERVICE!r}"
             return False
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", account):
+            KC_DEGRADED = f"unsupported keychain account name {account!r}"
+            return False
         blob = _GO_KEYRING_B64 + base64.b64encode(json.dumps(base).encode()).decode()
         rc, _o, err = _kc_run(["-i"], stdin="add-generic-password -U -s %s -a %s -w %s\n"
-                              % (KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, blob))
+                              % (KEYCHAIN_SERVICE, account, blob))
     if rc != 0:
         tool = "secret-tool" if IS_LINUX else "security"
         KC_DEGRADED = err.strip() or f"{tool} exited {rc}"
         return False
     # `security -i` reports a failed subcommand only as text, not via exit code
-    d = kc_decode(kc_read_raw())
+    d = kc_decode(kc_read_raw(account))
     ok = (isinstance(d, dict)
           and d.get("token", {}).get("refresh_token") == nested.get("token", {}).get("refresh_token"))
     if not ok:
@@ -645,14 +720,15 @@ def kc_write(nested):
     return ok
 
 
-def kc_delete():
-    """Remove agy's keychain item; True when gone (or never there)."""
+def kc_delete(account=None):
+    """Remove one agy keychain item; True when gone (or never there)."""
     global KC_DEGRADED
+    account = account or KEYCHAIN_ACCOUNT
     if IS_WIN:
-        rc, err = _wincred_delete()
+        rc, err = _wincred_delete(account)
     elif IS_LINUX:
         rc, _o, err = _st_run(["clear", "--", "service", KEYCHAIN_SERVICE,
-                               "username", KEYCHAIN_ACCOUNT])
+                               "username", account])
         if rc != 0:
             # secret-tool clear exits 1 with empty stderr when absent (note:
             # it also returns rc=1 with empty stderr if the keyring is locked)
@@ -663,7 +739,7 @@ def kc_delete():
         return True
     else:
         rc, _o, err = _kc_run(["delete-generic-password",
-                               "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT])
+                               "-s", KEYCHAIN_SERVICE, "-a", account])
     if rc != 0 and "could not be found" not in err:
         KC_DEGRADED = err.strip() or f"security exited {rc}"
         return False
@@ -1005,20 +1081,104 @@ def read_cred(path):
 
 def live_cred():
     """The credential agy actually uses: (loc, nested token|None, style).
-    loc is a file path, or KEYCHAIN_LOC when the OS credential store is active —
-    agy prefers the credential store there and only then falls back to its own
-    file, then the legacy gemini-cli one."""
+
+    agy 1.6+ picks one slot from the unified session marker and does not read
+    the other slot. Inside that slot the OS credential store wins, then that
+    slot's token file. oauth_creds.json is only a legacy-slot fallback."""
+    account = active_keychain_account()
+    token_file = active_token_file()
     if use_keychain():
-        nested, style = kc_read_cred()
+        nested, style = kc_read_cred(account)
         if nested:
-            return KEYCHAIN_LOC, nested, style
-    for path in (LIVE, LEGACY_LIVE):
+            return keychain_loc(account), nested, style
+    nested, style = read_cred(token_file)
+    if nested:
+        return token_file, nested, style
+    if not unified_session_active():
+        nested, style = read_cred(LEGACY_LIVE)
+        if nested:
+            return LEGACY_LIVE, nested, style
+    if use_keychain():
+        return keychain_loc(account), None, "keychain"
+    return token_file, None, "nested"
+
+
+def collect_cred_entries():
+    """Every credential agy might authenticate with, active slot first.
+
+    Login has to hide all of them. A stale unified keychain item, a unified
+    token file, or oauth_creds.json is enough for agy 1.6.4 to skip the
+    browser and open the cached account."""
+    entries = []
+    seen = set()
+
+    def add(path, token, style, account=None):
+        if not token or path in seen:
+            return
+        seen.add(path)
+        entries.append({
+            "path": path,
+            "style": style or "nested",
+            "token": token,
+            "account": account,
+        })
+
+    if use_keychain():
+        accounts = [active_keychain_account()]
+        for account in KEYCHAIN_ACCOUNTS:
+            if account not in accounts:
+                accounts.append(account)
+        for account in accounts:
+            nested, style = kc_read_cred(account)
+            add(keychain_loc(account), nested, style, account)
+    files = [active_token_file()]
+    for path in (LIVE, LIVE_UNIFIED, LEGACY_LIVE):
+        if path not in files:
+            files.append(path)
+    for path in files:
         nested, style = read_cred(path)
-        if nested:
-            return path, nested, style
-    if use_keychain():
-        return KEYCHAIN_LOC, None, "keychain"
-    return LIVE, None, "nested"
+        add(path, nested, style)
+    return entries
+
+
+def _remove_stored_credential(entry):
+    """Delete one stashed credential. True when it is gone."""
+    account = entry.get("account") or keychain_account_of(entry.get("path"))
+    if account:
+        return kc_delete(account)
+    path = entry.get("path")
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def clear_stored_credentials(entries):
+    """Delete each entry. Returns (cleared, failed_entry or None)."""
+    cleared = []
+    for entry in entries:
+        if not _remove_stored_credential(entry):
+            return cleared, entry
+        cleared.append(entry)
+    return cleared, None
+
+
+def restore_stored_credentials(entries):
+    """Write stashed credentials back to the locations they came from."""
+    ok = True
+    for entry in entries:
+        if not entry.get("token"):
+            continue
+        try:
+            write_live(entry["token"], entry.get("path") or LIVE,
+                       entry.get("style") or "nested", action="restored")
+        except CredentialStoreError as e:
+            ok = False
+            print(f"agy-switch: {e}", file=sys.stderr)
+    return ok
 
 
 class CredentialStoreError(Exception):
@@ -1028,14 +1188,17 @@ class CredentialStoreError(Exception):
 def write_live(nested, loc, style, action="switched"):
     """Write the live credential where agy reads it. When the OS credential
     store is active (macOS keychain, Linux Secret Service, Windows Credential
-    Manager) write there; an existing token file is kept in sync as a mirror
-    (an agy started over SSH reads only the file), while the legacy gemini-cli
-    file is never written. A refused store degrades to the token file with a
-    warning (except on Windows, where Credential Manager is mandatory)."""
-    if loc == KEYCHAIN_LOC:
-        if kc_write(nested):
-            if os.path.isfile(LIVE):
-                write_json_atomic(LIVE, nested)
+    Manager) write the slot named by `loc`; an existing token file for that
+    same slot is kept in sync as a mirror (an agy started over SSH reads only
+    the file). The other slot and the legacy gemini-cli file are left alone.
+    A refused store degrades to that slot's token file with a warning (except
+    on Windows, where Credential Manager is mandatory)."""
+    account = keychain_account_of(loc)
+    if account:
+        mirror = slot_file_for_account(account)
+        if kc_write(nested, account):
+            if os.path.isfile(mirror):
+                write_json_atomic(mirror, nested)
             return
         if IS_WIN:
             # agy on Windows reads the Credential Manager first, so the token
@@ -1045,8 +1208,8 @@ def write_live(nested, loc, style, action="switched"):
                 f"could not write the login to the Windows Credential Manager ({KC_DEGRADED}) — "
                 f"{suffix}")
         kc_warn()
-        os.makedirs(os.path.dirname(LIVE), exist_ok=True)
-        write_json_atomic(LIVE, nested)
+        os.makedirs(os.path.dirname(mirror), exist_ok=True)
+        write_json_atomic(mirror, nested)
         return
     write_json_atomic(loc, nested if style == "nested" else nested_to_flat(nested))
 
@@ -1281,20 +1444,21 @@ def cmd_logout(name, revoke):
         print(f"grant revoked at Google for {email}")
     was_live = False
     if use_keychain():
-        nested, _s = kc_read_cred()
-        if nested and refresh_token_of(nested) == refresh_token_of(tok):
-            if kc_delete():
-                was_live = True
-            else:
-                if IS_WIN:
-                    msg = (f"could not delete the login from the Windows Credential Manager "
-                           f"({KC_DEGRADED}) — logout stopped, profile '{name}' kept")
-                    if revoke:
-                        msg += ("\n  the grant was already revoked at Google, so this login no longer "
-                                f"works: run `agy-switch logout {name}` again to remove it")
-                    raise CredentialStoreError(msg)
-                kc_warn()
-    for path in (LIVE, LEGACY_LIVE):
+        for account in KEYCHAIN_ACCOUNTS:
+            nested, _s = kc_read_cred(account)
+            if nested and refresh_token_of(nested) == refresh_token_of(tok):
+                if kc_delete(account):
+                    was_live = True
+                else:
+                    if IS_WIN:
+                        msg = (f"could not delete the login from the Windows Credential Manager "
+                               f"({KC_DEGRADED}) — logout stopped, profile '{name}' kept")
+                        if revoke:
+                            msg += ("\n  the grant was already revoked at Google, so this login no longer "
+                                    f"works: run `agy-switch logout {name}` again to remove it")
+                        raise CredentialStoreError(msg)
+                    kc_warn()
+    for path in (LIVE, LIVE_UNIFIED, LEGACY_LIVE):
         nested, _style = read_cred(path)
         if nested and refresh_token_of(nested) == refresh_token_of(tok):
             os.remove(path)
@@ -1337,43 +1501,42 @@ def cmd_login():
             os.remove(p)
     os.makedirs(PROFILES, exist_ok=True)
 
-    lp, live, style = live_cred()
+    # Hide every slot agy can read. Clearing only the legacy keychain item
+    # leaves agy 1.6+ signed in via gemini/antigravity-unified (or a leftover
+    # token file / oauth_creds.json). The session marker stays: agy then
+    # writes the new login into the same slot the next launch reads.
+    entries = collect_cred_entries()
     stashed_rts = set()
-    extra = []
-    if live:
-        write_json_atomic(profile_path("_last"), live)  # same auto-backup as `use`
-        stashed_rts.add(refresh_token_of(live))
-        if lp == KEYCHAIN_LOC:
-            if not kc_delete():
-                if IS_WIN:
-                    raise CredentialStoreError(
-                        f"could not clear the active login from the Windows Credential Manager ({KC_DEGRADED}) — "
-                        "login aborted")
-                kc_warn()
-            # with the keychain entry gone agy would fall back to its token file
-            # and look logged in — stash that too so the browser flow starts
-            n2, s2 = read_cred(LIVE)
-            if n2:
-                extra.append({"path": LIVE, "style": s2, "token": n2})
-                stashed_rts.add(refresh_token_of(n2))
-                os.remove(LIVE)
-        else:
-            os.remove(lp)
-        write_json_atomic(stash, {"path": lp, "style": style, "token": live,
-                                  "extra": extra})
+    if entries:
+        write_json_atomic(profile_path("_last"), entries[0]["token"])  # same auto-backup as `use`
+        for entry in entries:
+            rt = refresh_token_of(entry["token"])
+            if rt:
+                stashed_rts.add(rt)
+        cleared, failed = clear_stored_credentials(entries)
+        if failed:
+            if not restore_stored_credentials(cleared):
+                die("login aborted, and the original login could not be put back.\n"
+                    "  It is saved as the profile '_last': run `agy-switch use _last` to restore it")
+            if IS_WIN and (failed.get("account") or keychain_account_of(failed.get("path"))):
+                raise CredentialStoreError(
+                    f"could not clear the active login from the Windows Credential Manager ({KC_DEGRADED}) — "
+                    "login aborted, previous login restored")
+            die(f"could not clear every credential agy reads ({KC_DEGRADED or failed.get('path')}) — "
+                "login aborted, previous login restored")
+        write_json_atomic(stash, {"path": entries[0]["path"],
+                                  "style": entries[0].get("style") or "nested",
+                                  "token": entries[0]["token"],
+                                  "extra": entries[1:]})
 
     def find_new_cred():
         """A freshly-written credential in any store agy may use here (never a
         stashed one — a still-running agy of the old account can rewrite its
         keychain item or file)."""
-        if use_keychain():
-            nested, _s = kc_read_cred()
-            if nested and refresh_token_of(nested) not in stashed_rts:
-                return nested
-        for path in (LIVE, LEGACY_LIVE):
-            nested, _s = read_cred(path)
-            if nested and refresh_token_of(nested) not in stashed_rts:
-                return nested
+        for entry in collect_cred_entries():
+            rt = refresh_token_of(entry["token"])
+            if rt and rt not in stashed_rts:
+                return entry["token"]
         return None
 
     stop = threading.Event()
@@ -1446,15 +1609,9 @@ def cmd_login():
     else:
         if os.path.exists(stash):
             st = load_json(stash) or {}
-            failed = False
             # put back every stashed entry, even when an earlier one fails
-            for x in ([st] if st.get("token") else []) + st.get("extra", []):
-                try:
-                    write_live(x["token"], x.get("path") or LIVE, x.get("style") or "nested",
-                               action="restored")
-                except CredentialStoreError as e:
-                    failed = True
-                    print(f"agy-switch: {e}", file=sys.stderr)
+            stashed = ([st] if st.get("token") else []) + list(st.get("extra") or [])
+            failed = not restore_stored_credentials(stashed)
             if failed:
                 # the stash stays; the same login is also the `_last` profile
                 die("login not completed, and the original login could not be put back.\n"
@@ -1881,18 +2038,19 @@ fi
 # account rewrites the shared credential when its access token refreshes
 # (hourly), which would otherwise silently revert the login. Skip when the live
 # credential already carries the same refresh token (same account, possibly
-# fresher). On macOS with a GUI the credential lives in the login keychain
-# (item: service gemini / account antigravity, go-keyring-base64 envelope);
-# on Linux with a local D-Bus desktop session and secret-tool it lives in
-# Secret Service (service gemini / username antigravity, raw JSON). agy itself
-# switches to the plain token file in SSH/WSL/container/Termux sessions or when
-# AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set, so the shim mirrors that split.
+# fresher). agy 1.6+ reads one slot: legacy (service gemini / account
+# antigravity, file antigravity-oauth-token) or unified (account
+# antigravity-unified, file antigravity-oauth-token-unified) when
+# ~/.gemini/antigravity-unified-session exists. File-only mode (SSH, WSL,
+# container, Termux, AGY_CLI_FORCE_FILE_TOKEN_STORAGE) uses
+# antigravity-oauth-token-unified-session instead of the home marker.
 # Keyring writes go over stdin (`security -i` / `secret-tool store`) so the
 # token never appears on a command line.
 # AGY_SWITCH_NO_REASSERT: `agy-switch login` sets this while the browser flow
 # runs — it deliberately removed the live credential to force a fresh login,
 # and re-asserting here would resurrect the old account before agy starts.
 CUR="$HOME/.local/share/agy-switch/current"
+ACCT="antigravity"
 TOK="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
 if [ -f "$CUR" ] && [ -z "$AGY_SWITCH_NO_REASSERT" ]; then
   P=$(head -c 64 "$CUR" 2>/dev/null)
@@ -1919,8 +2077,19 @@ if [ -f "$CUR" ] && [ -z "$AGY_SWITCH_NO_REASSERT" ]; then
               esac
             fi ;;
         esac
+        # Slot agy will actually read. Set before the keyring/file branches.
+        ACCT="antigravity"
+        TOK="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+        if [ "$KC" = "darwin" ] || [ "$KC" = "linux" ]; then
+          if [ -f "$HOME/.gemini/antigravity-unified-session" ]; then
+            ACCT="antigravity-unified"
+            TOK="$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+          fi
+        elif [ -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
+          TOK="$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+        fi
         if [ "$KC" = "darwin" ]; then
-          RAW=$(security find-generic-password -s gemini -a antigravity -w 2>/dev/null)
+          RAW=$(security find-generic-password -s gemini -a "$ACCT" -w 2>/dev/null)
           case "$RAW" in
             go-keyring-base64:*)
               B=${RAW#go-keyring-base64:}
@@ -1931,14 +2100,14 @@ if [ -f "$CUR" ] && [ -z "$AGY_SWITCH_NO_REASSERT" ]; then
           if [ -n "$RT_S" ] && [ "$RT_S" != "$RT_L" ]; then
             B=$(base64 < "$SRC" 2>/dev/null | tr -d '\n')
             if [ -n "$B" ]; then
-              printf '%s\n' "add-generic-password -U -s gemini -a antigravity -w go-keyring-base64:$B" \
+              printf '%s\n' "add-generic-password -U -s gemini -a $ACCT -w go-keyring-base64:$B" \
                 | security -i >/dev/null 2>&1
               # keep an existing token file in sync for agy sessions over SSH
               [ -f "$TOK" ] && cp "$SRC" "$TOK.tmp.$$" 2>/dev/null && chmod 600 "$TOK.tmp.$$" && mv -f "$TOK.tmp.$$" "$TOK"
             fi
           fi
         elif [ "$KC" = "linux" ]; then
-          RAW=$(secret-tool lookup -- service gemini username antigravity </dev/null 2>/dev/null)
+          RAW=$(secret-tool lookup -- service gemini username "$ACCT" </dev/null 2>/dev/null)
           case "$RAW" in
             go-keyring-base64:*)
               B=${RAW#go-keyring-base64:}
@@ -1949,7 +2118,7 @@ if [ -f "$CUR" ] && [ -z "$AGY_SWITCH_NO_REASSERT" ]; then
           if [ -n "$RT_S" ] && [ "$RT_S" != "$RT_L" ]; then
             SZ=$(wc -c < "$SRC" 2>/dev/null)
             if [ -n "$SZ" ] && [ "$SZ" -lt 8192 ] 2>/dev/null; then
-              if secret-tool store --label="Password for 'antigravity' on 'gemini'" -- service gemini username antigravity < "$SRC" >/dev/null 2>&1; then
+              if secret-tool store --label="Password for '$ACCT' on 'gemini'" -- service gemini username "$ACCT" < "$SRC" >/dev/null 2>&1; then
                 # keep an existing token file in sync for agy sessions over SSH
                 [ -f "$TOK" ] && cp "$SRC" "$TOK.tmp.$$" 2>/dev/null && chmod 600 "$TOK.tmp.$$" && mv -f "$TOK.tmp.$$" "$TOK"
               fi
@@ -3843,11 +4012,13 @@ def proxy_manager():
 
 USAGE = """agy-switch — multi-account manager for Antigravity CLI (agy).
 
-agy keeps one OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token
-(on macOS with a GUI: in the login keychain, service "gemini" / account
-"antigravity"; on Linux desktops: in Secret Service, service "gemini" /
-username "antigravity"; on Windows: in the Credential Manager as
-"gemini:antigravity").
+agy keeps one OAuth token. agy 1.6+ stores it in one of two slots:
+legacy (keychain service "gemini" / account "antigravity", file
+~/.gemini/antigravity-cli/antigravity-oauth-token) or unified (account
+"antigravity-unified", file antigravity-oauth-token-unified) when
+~/.gemini/antigravity-unified-session exists. Linux desktops use Secret
+Service with the same service and username; Windows uses Credential Manager
+as "gemini:<account>".
 A "profile" is a snapshot of that credential.
 Switching = writing a snapshot back.
 
