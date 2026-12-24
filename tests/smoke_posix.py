@@ -397,4 +397,110 @@ finally:
     _m.STORE, _m.PROFILES, _m.META_FILE, _m.CURRENT = _orig_store, _orig_profiles, _orig_meta, _orig_cur
     _m.live_cred, _m.ensure_fresh_token, _m.quota_for_profile = _orig_live_cred, _orig_ensure, _orig_quota
 
+# 6. agy 1.6+ slotted credentials: login must see and clear every store,
+# not only the legacy keychain item. Fake keychain — never the login keychain.
+_slot_home = tempfile.mkdtemp()
+_slot_cli = os.path.join(_slot_home, ".gemini", "antigravity-cli")
+os.makedirs(_slot_cli, exist_ok=True)
+_slot_saved = {
+    "LIVE": _m.LIVE,
+    "LIVE_UNIFIED": _m.LIVE_UNIFIED,
+    "LEGACY_LIVE": _m.LEGACY_LIVE,
+    "UNIFIED_SESSION": _m.UNIFIED_SESSION,
+    "UNIFIED_SESSION_FILE": _m.UNIFIED_SESSION_FILE,
+    "_kc_run": _m._kc_run,
+    "use_keychain": _m.use_keychain,
+    "KC_DEGRADED": _m.KC_DEGRADED,
+}
+_m.LIVE = os.path.join(_slot_cli, "antigravity-oauth-token")
+_m.LIVE_UNIFIED = os.path.join(_slot_cli, "antigravity-oauth-token-unified")
+_m.LEGACY_LIVE = os.path.join(_slot_home, ".gemini", "oauth_creds.json")
+_m.UNIFIED_SESSION = os.path.join(_slot_home, ".gemini", "antigravity-unified-session")
+_m.UNIFIED_SESSION_FILE = os.path.join(_slot_cli, "antigravity-oauth-token-unified-session")
+open(_m.UNIFIED_SESSION, "w").close()
+os.chmod(_m.UNIFIED_SESSION, 0o600)
+_kc_db = {}
+
+def _fake_security(args, stdin=None):
+    if args == ["-i"]:
+        parts = (stdin or "").strip().split()
+        svc = parts[parts.index("-s") + 1]
+        acct = parts[parts.index("-a") + 1]
+        _kc_db[(svc, acct)] = parts[parts.index("-w") + 1]
+        return 0, "", ""
+    if args and args[0] == "find-generic-password":
+        key = (args[args.index("-s") + 1], args[args.index("-a") + 1])
+        blob = _kc_db.get(key)
+        if blob is None:
+            return 44, "", "The specified item could not be found in the keychain.\n"
+        return 0, blob + "\n", ""
+    if args and args[0] == "delete-generic-password":
+        key = (args[args.index("-s") + 1], args[args.index("-a") + 1])
+        if _kc_db.pop(key, None) is None:
+            return 44, "", "The specified item could not be found in the keychain.\n"
+        return 0, "", ""
+    return 1, "", "unexpected security args"
+
+def _slot_tok(rt, email):
+    return {"token": {"access_token": "x", "refresh_token": rt,
+                       "expiry": "2099-01-01T00:00:00Z"}, "id_token": jwt(email)}
+
+try:
+    _m._kc_run = _fake_security
+    _m.KC_DEGRADED = ""
+    _m.use_keychain = lambda: True
+    check("unified marker selects the unified slot", _m.unified_session_active() is True)
+    check("kc_write unified account round-trips",
+          _m.kc_write(_slot_tok("rt-unified", "unified@ex.com"), _m.KEYCHAIN_ACCOUNT_UNIFIED) is True)
+    check("kc_write legacy account stays separate",
+          _m.kc_write(_slot_tok("rt-legacy", "legacy@ex.com"), _m.KEYCHAIN_ACCOUNT_LEGACY) is True)
+    json.dump(_slot_tok("rt-file", "file@ex.com"), open(_m.LIVE, "w"))
+    json.dump(_slot_tok("rt-ufile", "ufile@ex.com"), open(_m.LIVE_UNIFIED, "w"))
+    json.dump({"access_token": "x", "refresh_token": "rt-oauth", "token_type": "Bearer"},
+              open(_m.LEGACY_LIVE, "w"))
+    _loc, _live, _style = _m.live_cred()
+    check("live_cred reads unified keychain, not the legacy file",
+          _loc.endswith("/" + _m.KEYCHAIN_ACCOUNT_UNIFIED)
+          and _live["token"]["refresh_token"] == "rt-unified")
+    _entries = _m.collect_cred_entries()
+    _rts = {_e["token"]["token"]["refresh_token"] for _e in _entries}
+    check("login collection includes every fallback store",
+          _rts == {"rt-unified", "rt-legacy", "rt-file", "rt-ufile", "rt-oauth"})
+    _cleared, _failed = _m.clear_stored_credentials(_entries)
+    _loc2, _live2, _style2 = _m.live_cred()
+    check("clearing every store leaves agy with nothing to reuse",
+          _failed is None and _live2 is None and _kc_db == {}
+          and not os.path.exists(_m.LIVE) and not os.path.exists(_m.LIVE_UNIFIED)
+          and not os.path.exists(_m.LEGACY_LIVE)
+          and os.path.isfile(_m.UNIFIED_SESSION))
+    check("failed login restores each stashed store",
+          _m.restore_stored_credentials(_cleared)
+          and _m.kc_read_cred(_m.KEYCHAIN_ACCOUNT_UNIFIED)[0]["token"]["refresh_token"] == "rt-unified"
+          and _m.kc_read_cred(_m.KEYCHAIN_ACCOUNT_LEGACY)[0]["token"]["refresh_token"] == "rt-legacy"
+          and json.load(open(_m.LIVE))["token"]["refresh_token"] == "rt-file"
+          and json.load(open(_m.LIVE_UNIFIED))["token"]["refresh_token"] == "rt-ufile"
+          and json.load(open(_m.LEGACY_LIVE))["refresh_token"] == "rt-oauth")
+    os.remove(_m.UNIFIED_SESSION)
+    _loc3, _live3, _style3 = _m.live_cred()
+    check("without the marker, live_cred stays on the legacy keychain item",
+          _m.unified_session_active() is False
+          and _loc3.endswith("/" + _m.KEYCHAIN_ACCOUNT_LEGACY)
+          and _live3["token"]["refresh_token"] == "rt-legacy")
+    # file-only mode follows the marker beside the token file
+    _m.use_keychain = lambda: False
+    open(_m.UNIFIED_SESSION_FILE, "w").close()
+    _loc4, _live4, _style4 = _m.live_cred()
+    check("file-only mode with the unified marker reads the unified token file",
+          _m.unified_session_active() is True and _loc4 == _m.LIVE_UNIFIED
+          and _live4["token"]["refresh_token"] == "rt-ufile")
+finally:
+    _m.LIVE = _slot_saved["LIVE"]
+    _m.LIVE_UNIFIED = _slot_saved["LIVE_UNIFIED"]
+    _m.LEGACY_LIVE = _slot_saved["LEGACY_LIVE"]
+    _m.UNIFIED_SESSION = _slot_saved["UNIFIED_SESSION"]
+    _m.UNIFIED_SESSION_FILE = _slot_saved["UNIFIED_SESSION_FILE"]
+    _m._kc_run = _slot_saved["_kc_run"]
+    _m.use_keychain = _slot_saved["use_keychain"]
+    _m.KC_DEGRADED = ""
+
 sys.exit(0 if ok else 1)
