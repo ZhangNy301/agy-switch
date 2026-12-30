@@ -366,6 +366,26 @@ if sys.platform.startswith("linux") and not (os.path.exists("/.dockerenv") or os
     subprocess.run([_shim_path], env=_sh_env, check=True, timeout=15)
     check("shim linux mirrors existing $TOK when re-asserting keyring",
           json.load(open(_sh_tok))["token"]["refresh_token"] == "rt-shim-1")
+    # Compact live JSON with the same refresh_token must NOT trigger a rewrite
+    open(_st_log, "w").close()
+    open(_st_val, "w").write(json.dumps(
+        {"token": {"access_token": "at-fresh", "refresh_token": "rt-shim-1"}},
+        separators=(",", ":"),
+    ))
+    subprocess.run([_shim_path], env=_sh_env, check=True, timeout=15)
+    check("shim linux skips Secret Service rewrite when compact refresh_token matches",
+          "store" not in open(_st_log).read()
+          and json.loads(open(_st_val).read())["token"]["access_token"] == "at-fresh")
+    # Different refresh_token still triggers re-assert rewrite
+    open(_st_log, "w").close()
+    open(_st_val, "w").write(json.dumps(
+        {"token": {"access_token": "at-other", "refresh_token": "rt-other"}},
+        separators=(",", ":"),
+    ))
+    subprocess.run([_shim_path], env=_sh_env, check=True, timeout=15)
+    check("shim linux rewrites Secret Service when refresh_token differs",
+          "store" in open(_st_log).read()
+          and json.loads(open(_st_val).read())["token"]["refresh_token"] == "rt-shim-1")
     # WSL bypasses Secret Service and writes $TOK directly
     os.remove(_st_val)
     os.remove(_sh_tok)
@@ -373,6 +393,102 @@ if sys.platform.startswith("linux") and not (os.path.exists("/.dockerenv") or os
     check("shim linux bypasses Secret Service in WSL and writes $TOK",
           not os.path.exists(_st_val)
           and json.load(open(_sh_tok))["token"]["refresh_token"] == "rt-shim-1")
+
+# 4c. SHIM_TEMPLATE refresh_token whitespace-insensitive comparison (file fallback + macOS Keychain)
+_rt_home = tempfile.mkdtemp()
+_rt_bin = os.path.join(_rt_home, "bin")
+os.makedirs(_rt_bin, exist_ok=True)
+os.makedirs(f"{_rt_home}/.local/share/agy-switch/profiles", exist_ok=True)
+os.makedirs(f"{_rt_home}/.gemini/antigravity-cli", exist_ok=True)
+open(f"{_rt_home}/.local/share/agy-switch/.netcheck", "w").write(f"{int(time.time())} 1 US D\n")
+_rt_prof = {"token": {"access_token": "at-shim", "refresh_token": "1//0abc-DEF_123:xyz"}, "id_token_email": "r@ex.com"}
+# Standard json.dump writes `"refresh_token": "..."` (with space after colon)
+json.dump(_rt_prof, open(f"{_rt_home}/.local/share/agy-switch/profiles/r1.json", "w"))
+open(f"{_rt_home}/.local/share/agy-switch/current", "w").write("r1")
+_rt_real = os.path.join(_rt_bin, "agy-real")
+open(_rt_real, "w").write("#!/bin/sh\nexit 0\n")
+os.chmod(_rt_real, 0o755)
+_rt_shim = os.path.join(_rt_bin, "agy")
+open(_rt_shim, "w").write(
+    _m.SHIM_TEMPLATE
+    .replace("@MARKER@", _m.SHIM_MARKER)
+    .replace("@REAL@", _rt_real)
+)
+os.chmod(_rt_shim, 0o755)
+_rt_tok = f"{_rt_home}/.gemini/antigravity-cli/antigravity-oauth-token"
+_rt_env_file = {"HOME": _rt_home, "PATH": f"{_rt_bin}:/usr/bin:/bin",
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+# Compact JSON (`"refresh_token":"..."`) with same token -> must NOT overwrite
+open(_rt_tok, "w").write(json.dumps(
+    {"token": {"access_token": "at-fresh", "refresh_token": "1//0abc-DEF_123:xyz"}},
+    separators=(",", ":"),
+))
+subprocess.run([_rt_shim], env=_rt_env_file, check=True, timeout=15)
+check("shim file fallback skips rewrite when compact refresh_token matches spaced profile",
+      json.load(open(_rt_tok))["token"]["access_token"] == "at-fresh")
+# Different refresh_token -> MUST re-assert profile
+open(_rt_tok, "w").write(json.dumps(
+    {"token": {"access_token": "at-other", "refresh_token": "1//0different"}},
+    separators=(",", ":"),
+))
+subprocess.run([_rt_shim], env=_rt_env_file, check=True, timeout=15)
+_rt_after = json.load(open(_rt_tok))
+check("shim file fallback rewrites when refresh_token differs",
+      _rt_after["token"]["refresh_token"] == "1//0abc-DEF_123:xyz"
+      and _rt_after["token"]["access_token"] == "at-shim")
+# Empty refresh_token in profile -> must NOT overwrite live token
+json.dump({"token": {"access_token": "at-empty", "refresh_token": ""}},
+          open(f"{_rt_home}/.local/share/agy-switch/profiles/r-empty.json", "w"))
+open(f"{_rt_home}/.local/share/agy-switch/current", "w").write("r-empty")
+open(_rt_tok, "w").write(json.dumps(
+    {"token": {"access_token": "at-keep", "refresh_token": "1//0keep"}},
+    separators=(",", ":"),
+))
+subprocess.run([_rt_shim], env=_rt_env_file, check=True, timeout=15)
+check("shim ignores empty refresh_token in profile",
+      json.load(open(_rt_tok))["token"]["refresh_token"] == "1//0keep")
+open(f"{_rt_home}/.local/share/agy-switch/current", "w").write("r1")
+
+if sys.platform == "darwin":
+    _kc_log = os.path.join(_rt_home, "kc.log")
+    _kc_val = os.path.join(_rt_home, "kc.val")
+    _fake_sec = os.path.join(_rt_bin, "security")
+    open(_fake_sec, "w").write(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> {_kc_log}\n"
+        "if [ \"$1\" = \"find-generic-password\" ]; then\n"
+        f"  [ -f {_kc_val} ] && cat {_kc_val} && exit 0\n"
+        "  exit 44\n"
+        "elif [ \"$1\" = \"-i\" ]; then\n"
+        "  read -r line\n"
+        f"  printf '%s' \"${{line##*-w }}\" > {_kc_val}\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n"
+    )
+    os.chmod(_fake_sec, 0o755)
+    _rt_env_mac = {"HOME": _rt_home, "PATH": f"{_rt_bin}:/usr/bin:/bin"}
+    _compact_same = json.dumps(
+        {"token": {"access_token": "at-fresh", "refresh_token": "1//0abc-DEF_123:xyz"}},
+        separators=(",", ":"),
+    ).encode()
+    open(_kc_val, "w").write("go-keyring-base64:" + base64.b64encode(_compact_same).decode())
+    open(_kc_log, "w").close()
+    subprocess.run([_rt_shim], env=_rt_env_mac, check=True, timeout=15)
+    check("shim darwin skips keychain rewrite when compact refresh_token matches spaced profile",
+          "-i" not in open(_kc_log).read())
+    _compact_diff = json.dumps(
+        {"token": {"access_token": "at-other", "refresh_token": "1//0different"}},
+        separators=(",", ":"),
+    ).encode()
+    open(_kc_val, "w").write("go-keyring-base64:" + base64.b64encode(_compact_diff).decode())
+    open(_kc_log, "w").close()
+    subprocess.run([_rt_shim], env=_rt_env_mac, check=True, timeout=15)
+    _kc_raw = open(_kc_val).read()
+    _kc_dec = json.loads(base64.b64decode(_kc_raw.split("go-keyring-base64:", 1)[1]).decode())
+    check("shim darwin rewrites keychain when refresh_token differs",
+          "-i" in open(_kc_log).read()
+          and _kc_dec["token"]["refresh_token"] == "1//0abc-DEF_123:xyz")
 
 # 5. adopt_live_if_orphan ignores leftover _last.json
 _adopt_home = tempfile.mkdtemp()
