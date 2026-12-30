@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.4
+
+- Fix the POSIX `agy` proxy shim needlessly rewriting the live credential (macOS Keychain, Linux Secret Service, or token file) on every invocation when the profile JSON (`"refresh_token": "..."`) and `agy`'s compact JSON (`"refresh_token":"..."`) differed only in whitespace around `:`. The shim now extracts and compares only the `refresh_token` value, avoiding clobbering freshly refreshed access tokens and unnecessary Keychain `mdat` mutations
+
 ## 1.1.3
 
 - **Linux Secret Service keyring support (#9, thanks @xihale).** On Linux desktops with a reachable D-Bus session and `secret-tool` installed (`libsecret-tools` on Debian/Ubuntu, `libsecret` on Fedora/Arch), `agy-switch` and its proxy shim now read/write `agy`'s OAuth token directly in the Secret Service keyring (`service="gemini"`, `username="antigravity"`, raw JSON) instead of the token file. Headless, SSH, WSL, container, Termux, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` setups continue to use the token file; keyring failures degrade cleanly to the token file
